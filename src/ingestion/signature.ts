@@ -61,7 +61,11 @@ export function parseStripeSignatureHeader(
     const key = trimmed.slice(0, eqIdx).trim();
     const val = trimmed.slice(eqIdx + 1).trim();
 
-    if (key === "t" && /^\d+$/.test(val)) {
+    if (key === "t") {
+      // Reject duplicate or malformed t= parameters (prevents replay-window smuggling)
+      if (timestampRaw !== null || !/^\d+$/.test(val)) {
+        return null;
+      }
       timestampRaw = val;
     } else if (key === "v1" && val.length > 0) {
       v1Signatures.push(val);
@@ -145,7 +149,17 @@ export function verifySignature(params: VerifySignatureParams): boolean {
       ? parseStripeSignatureHeader(signatureHeader)
       : null;
 
-  const effectiveTimestampMs = timestampMs ?? stripeParsed?.timestampMs;
+  // When Stripe-format signature is parsed, reject any mismatch against an
+  // externally supplied timestampMs and always validate the signed timestamp.
+  if (
+    stripeParsed &&
+    timestampMs !== undefined &&
+    timestampMs !== stripeParsed.timestampMs
+  ) {
+    return false;
+  }
+
+  const effectiveTimestampMs = stripeParsed?.timestampMs ?? timestampMs;
 
   // Timestamp tolerance check: reject both stale AND far-future signatures
   if (
@@ -212,13 +226,27 @@ export function extractTimestampFromHeader(
     return undefined;
   }
 
-  // Stripe format: t=<unix_seconds>,v1=<sig>
-  const match = headerValue.match(/(?:^|,\s*)t=(\d+)(?:,|$)/);
-  if (!match) {
+  // Stripe format: t=<unix_seconds>,v1=<sig> — reject duplicate or malformed t= fields
+  let timestampRaw: string | null = null;
+  for (const part of headerValue.split(",")) {
+    const trimmed = part.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (key === "t") {
+      if (timestampRaw !== null || !/^\d+$/.test(val)) {
+        return undefined;
+      }
+      timestampRaw = val;
+    }
+  }
+
+  if (!timestampRaw) {
     return undefined;
   }
 
-  const seconds = Number(match[1]);
+  const seconds = Number(timestampRaw);
   if (!Number.isFinite(seconds) || seconds <= 0) {
     return undefined;
   }

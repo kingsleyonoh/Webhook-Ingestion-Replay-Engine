@@ -269,11 +269,17 @@ describe("deliverWebhook — HTTP client", () => {
 
       let receivedAuth: string | undefined;
       let receivedDocsSecret: string | undefined;
+      let receivedCustomSecret: string | undefined;
+      let receivedCustomToken: string | undefined;
+      let receivedTrace: string | undefined;
       nock(otherOrigin)
         .post("/target")
         .reply(function () {
           receivedAuth = this.req.headers["authorization"] as string | undefined;
           receivedDocsSecret = this.req.headers["x-klevar-docs-secret"] as string | undefined;
+          receivedCustomSecret = this.req.headers["x-webhook-secret"] as string | undefined;
+          receivedCustomToken = this.req.headers["x-custom-token"] as string | undefined;
+          receivedTrace = this.req.headers["x-trace-id"] as string | undefined;
           return [200, "ok"];
         });
 
@@ -283,12 +289,18 @@ describe("deliverWebhook — HTTP client", () => {
           "content-type": "application/json",
           authorization: "Bearer super-secret",
           "x-klevar-docs-secret": "portal-secret",
+          "x-webhook-secret": "custom-secret",
+          "x-custom-token": "custom-token",
+          "x-trace-id": "trace-keep",
         },
       });
 
       expect(result.statusCode).toBe(200);
       expect(receivedAuth).toBeUndefined();
       expect(receivedDocsSecret).toBeUndefined();
+      expect(receivedCustomSecret).toBeUndefined();
+      expect(receivedCustomToken).toBeUndefined();
+      expect(receivedTrace).toBe("trace-keep");
     });
 
     it("should stop streaming response body after 4KB without buffering entire stream", async () => {

@@ -309,21 +309,34 @@ async function handleUpdateSource(
   if (updateData.enabled !== undefined)
     setClause.enabled = updateData.enabled;
 
-  const result = await db
-    .update(sources)
-    .set(setClause)
-    .where(and(eq(sources.id, id), eq(sources.tenantId, tenantId)))
-    .returning({
-      id: sources.id,
-      tenantId: sources.tenantId,
-      name: sources.name,
-      slug: sources.slug,
-      signatureHeader: sources.signatureHeader,
-      signatureAlgo: sources.signatureAlgo,
-      enabled: sources.enabled,
-      createdAt: sources.createdAt,
-      updatedAt: sources.updatedAt,
-    });
+  let result;
+  try {
+    result = await db
+      .update(sources)
+      .set(setClause)
+      .where(and(eq(sources.id, id), eq(sources.tenantId, tenantId)))
+      .returning({
+        id: sources.id,
+        tenantId: sources.tenantId,
+        name: sources.name,
+        slug: sources.slug,
+        signatureHeader: sources.signatureHeader,
+        signatureAlgo: sources.signatureAlgo,
+        enabled: sources.enabled,
+        createdAt: sources.createdAt,
+        updatedAt: sources.updatedAt,
+      });
+  } catch (err: unknown) {
+    const pgError = extractPgError(err);
+    if (pgError?.code === "23505") {
+      const constraintName =
+        pgError.constraint_name ?? pgError.constraint ?? "";
+      if (constraintName.includes("slug") && updateData.slug) {
+        throw new DuplicateSourceError(updateData.slug);
+      }
+    }
+    throw err;
+  }
 
   const updated = result[0];
   if (!updated) {
