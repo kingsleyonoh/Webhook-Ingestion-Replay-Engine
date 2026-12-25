@@ -132,4 +132,40 @@ describe("Event archiver job (integration)", () => {
     // Should be exactly 1 (the old event, archived once)
     expect(archived).toHaveLength(1);
   });
+
+  it("should archive old events that have child deliveries without FK 23503 error", async () => {
+    const { runEventArchiver } = await import("../../../src/jobs/event-archiver.js");
+
+    const destRes = await db.sql`
+      INSERT INTO destinations (tenant_id, source_id, url, method, enabled)
+      VALUES (${tenantId}, ${sourceId}, 'https://example.com/archive-fk', 'POST', true)
+      RETURNING id
+    `;
+    const destId = destRes[0]!.id as string;
+
+    const oldDate = new Date();
+    oldDate.setDate(oldDate.getDate() - 120);
+    const evRes = await db.sql`
+      INSERT INTO events (tenant_id, source_id, idempotency_key, headers, payload, status, received_at)
+      VALUES (${tenantId}, ${sourceId}, ${`archiver-fk-${Date.now()}`}, '{}', '{"fk":true}', 'delivered', ${oldDate.toISOString()})
+      RETURNING id
+    `;
+    const fkEventId = evRes[0]!.id as string;
+
+    await db.sql`
+      INSERT INTO deliveries (tenant_id, event_id, destination_id, attempt, status, status_code)
+      VALUES (${tenantId}, ${fkEventId}, ${destId}, 1, 'success', 200)
+    `;
+
+    const result = await runEventArchiver(process.env["DATABASE_URL"]!, 90);
+    expect(result.archived).toBeGreaterThanOrEqual(1);
+
+    const remainingEvents = await db.sql`SELECT id FROM events WHERE id = ${fkEventId}`;
+    const remainingDeliveries = await db.sql`SELECT id FROM deliveries WHERE event_id = ${fkEventId}`;
+    const archivedRows = await db.sql`SELECT id FROM events_archive WHERE id = ${fkEventId}`;
+
+    expect(remainingEvents).toHaveLength(0);
+    expect(remainingDeliveries).toHaveLength(0);
+    expect(archivedRows).toHaveLength(1);
+  });
 });

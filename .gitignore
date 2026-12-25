@@ -1,8 +1,6 @@
 # AI Workflow System (proprietary)
-.agent/workflows/
-.agent/guides/
-.agent/agents/
-.agent/.last-sync
+.agent/
+.pi/
 
 # Internal project planning
 docs/progress.md

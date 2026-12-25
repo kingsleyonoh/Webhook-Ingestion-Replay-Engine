@@ -1,10 +1,10 @@
 /**
- * Redis-backed source config cache for the ingestion pipeline.
- * Section 10b — reduces DB load on high-throughput webhook endpoints.
+ * Tenant-scoped Redis-backed source config cache for the ingestion pipeline.
  *
- * Cache key: source:config:{slug}
+ * Cache key (tenant-scoped): source:config:{tenantId}:{slug}
+ * Slug-to-tenant lookup index: source:slug:{slug} -> tenantId (owner-checked on invalidation)
  * TTL: 60 seconds
- * Invalidated on source update (PUT /api/sources/:id)
+ * Invalidated on source update (PUT /api/sources/:id) strictly for the owning tenant.
  */
 
 import type { Redis } from "ioredis";
@@ -23,53 +23,105 @@ export interface CachedSourceConfig {
 /** Cache TTL in seconds */
 export const CACHE_TTL = 60;
 
-/** Redis key prefix for source config */
+/** Redis key prefix for tenant-scoped source config */
 export const CACHE_PREFIX = "source:config:";
+
+/** Redis key prefix for slug -> owning tenantId lookup */
+export const SLUG_TENANT_PREFIX = "source:slug:";
 
 const cacheLogger = logger.child({ module: "source-cache" });
 
+export function buildSourceCacheKey(tenantId: string, slug: string): string {
+  return `${CACHE_PREFIX}${tenantId}:${slug}`;
+}
+
+export function buildSlugTenantKey(slug: string): string {
+  return `${SLUG_TENANT_PREFIX}${slug}`;
+}
+
 /**
- * Retrieve a cached source config by slug.
- * Returns null on cache miss.
+ * Retrieve a cached source config scoped by tenantId and slug.
+ * Returns null on cache miss or tenant mismatch.
  */
 export async function getCachedSource(
   redis: Redis,
+  tenantId: string,
   slug: string
 ): Promise<CachedSourceConfig | null> {
-  const key = `${CACHE_PREFIX}${slug}`;
+  const key = buildSourceCacheKey(tenantId, slug);
   const raw = await redis.get(key);
 
   if (raw === null) {
-    cacheLogger.debug({ slug }, "Source config cache miss");
+    cacheLogger.debug({ tenantId, slug }, "Source config cache miss");
     return null;
   }
 
-  cacheLogger.debug({ slug }, "Source config cache hit");
-  return JSON.parse(raw) as CachedSourceConfig;
+  const parsed = JSON.parse(raw) as CachedSourceConfig;
+  if (parsed.tenantId !== tenantId) {
+    cacheLogger.warn(
+      { expectedTenantId: tenantId, actualTenantId: parsed.tenantId, slug },
+      "Source config cache tenant mismatch — ignoring"
+    );
+    return null;
+  }
+
+  cacheLogger.debug({ tenantId, slug }, "Source config cache hit");
+  return parsed;
 }
 
 /**
- * Store a source config in Redis with TTL.
+ * Resolve a globally unique slug to its cached source config via the
+ * slug->tenantId index and the tenant-scoped config entry.
+ */
+export async function getCachedSourceBySlug(
+  redis: Redis,
+  slug: string
+): Promise<CachedSourceConfig | null> {
+  const tenantId = await redis.get(buildSlugTenantKey(slug));
+  if (!tenantId) {
+    return null;
+  }
+  return getCachedSource(redis, tenantId, slug);
+}
+
+/**
+ * Store a source config in Redis under the tenant-scoped key with TTL,
+ * plus the slug->tenantId index for single-slug ingestion routes.
  */
 export async function setCachedSource(
   redis: Redis,
+  tenantId: string,
   slug: string,
   config: CachedSourceConfig
 ): Promise<void> {
-  const key = `${CACHE_PREFIX}${slug}`;
-  await redis.set(key, JSON.stringify(config), "EX", CACHE_TTL);
-  cacheLogger.debug({ slug }, "Source config cached");
+  const key = buildSourceCacheKey(tenantId, slug);
+  const slugKey = buildSlugTenantKey(slug);
+  await Promise.all([
+    redis.set(key, JSON.stringify(config), "EX", CACHE_TTL),
+    redis.set(slugKey, tenantId, "EX", CACHE_TTL),
+  ]);
+  cacheLogger.debug({ tenantId, slug }, "Source config cached");
 }
 
 /**
- * Remove a cached source config by slug.
- * Called on source update to ensure stale config is not served.
+ * Remove a cached source config strictly for the owning tenant.
+ * Only deletes the slug->tenantId index if it belongs to `tenantId`,
+ * preventing one tenant from evicting another tenant's cache entry.
  */
 export async function invalidateCachedSource(
   redis: Redis,
+  tenantId: string,
   slug: string
 ): Promise<void> {
-  const key = `${CACHE_PREFIX}${slug}`;
+  const key = buildSourceCacheKey(tenantId, slug);
+  const slugKey = buildSlugTenantKey(slug);
+
   await redis.del(key);
-  cacheLogger.debug({ slug }, "Source config cache invalidated");
+
+  const indexedTenant = await redis.get(slugKey);
+  if (indexedTenant === tenantId) {
+    await redis.del(slugKey);
+  }
+
+  cacheLogger.debug({ tenantId, slug }, "Source config cache invalidated");
 }

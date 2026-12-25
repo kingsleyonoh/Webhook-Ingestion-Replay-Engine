@@ -33,11 +33,11 @@ const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/;
 /** Request body schema for source creation */
 const createSourceBodySchema = z.object({
   name: z
-    .string({ required_error: "name is required" })
+    .string()
     .trim()
     .min(1, "name must not be empty"),
   slug: z
-    .string({ required_error: "slug is required" })
+    .string()
     .trim()
     .min(1, "slug must not be empty")
     .regex(
@@ -134,7 +134,7 @@ async function handleCreateSource(
 ): Promise<unknown> {
   const parseResult = createSourceBodySchema.safeParse(request.body);
   if (!parseResult.success) {
-    const details = parseResult.error.errors.map((e) => e.message);
+    const details = parseResult.error.issues.map((e) => e.message);
     throw new ValidationError(
       "Invalid source creation request",
       details
@@ -149,6 +149,16 @@ async function handleCreateSource(
     signing_secret,
   } = parseResult.data;
   const tenantId = request.tenantId;
+
+  // Prevent cross-tenant slug collision (POST /webhooks/:sourceSlug is public by slug)
+  const existingSlug = await db
+    .select({ id: sources.id })
+    .from(sources)
+    .where(eq(sources.slug, slug))
+    .limit(1);
+  if (existingSlug.length > 0) {
+    throw new DuplicateSourceError(slug);
+  }
 
   // Encrypt signing_secret before DB persistence
   let encryptedSecret: string | null = null;
@@ -249,7 +259,7 @@ async function handleUpdateSource(
 
   const bodyParse = updateSourceBodySchema.safeParse(request.body);
   if (!bodyParse.success) {
-    const details = bodyParse.error.errors.map((e) => e.message);
+    const details = bodyParse.error.issues.map((e) => e.message);
     throw new ValidationError(
       "Invalid source update request",
       details
@@ -265,6 +275,18 @@ async function handleUpdateSource(
     .where(and(eq(sources.id, id), eq(sources.tenantId, tenantId)))
     .limit(1);
   const oldSlug = currentSource[0]?.slug;
+
+  // Prevent cross-tenant slug collision when renaming slug
+  if (updateData.slug && updateData.slug !== oldSlug) {
+    const colliding = await db
+      .select({ id: sources.id })
+      .from(sources)
+      .where(eq(sources.slug, updateData.slug))
+      .limit(1);
+    if (colliding.length > 0) {
+      throw new DuplicateSourceError(updateData.slug);
+    }
+  }
 
   const setClause: Record<string, unknown> = {
     updatedAt: new Date(),
@@ -308,12 +330,12 @@ async function handleUpdateSource(
     throw new SourceNotFoundError(id);
   }
 
-  // Invalidate cache for old slug (always) and new slug (if changed)
+  // Invalidate cache strictly for this tenant for old slug and new slug (if changed)
   if (oldSlug) {
-    await invalidateCachedSource(redis, oldSlug);
+    await invalidateCachedSource(redis, tenantId, oldSlug);
   }
   if (updateData.slug && updateData.slug !== oldSlug) {
-    await invalidateCachedSource(redis, updateData.slug);
+    await invalidateCachedSource(redis, tenantId, updateData.slug);
   }
 
   return reply.status(200).send({

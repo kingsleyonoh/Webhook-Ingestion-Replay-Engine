@@ -164,6 +164,74 @@ describe("URL Validator — SSRF Protection", () => {
       );
       expect(() => validateDestinationUrl("http://[fd00::1]/hook")).toThrow();
     });
+
+    it("should reject IPv4-mapped IPv6 private/loopback/metadata addresses", async () => {
+      const { validateDestinationUrl, isPrivateIp } = await import(
+        "../../../src/lib/url-validator.js"
+      );
+      for (const ip of [
+        "::ffff:127.0.0.1",
+        "::ffff:7f00:1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1",
+        "::ffff:172.18.0.5",
+        "::",
+        "fe80::1",
+        "fe80::1%eth0",
+        "64:ff9b::127.0.0.1",
+        "ff02::1",
+      ]) {
+        expect(isPrivateIp(ip), `expected ${ip} to be private`).toBe(true);
+      }
+      expect(() => validateDestinationUrl("http://[::ffff:127.0.0.1]/hook")).toThrow();
+      expect(() => validateDestinationUrl("http://[::ffff:169.254.169.254]/latest/meta-data")).toThrow();
+      expect(() => validateDestinationUrl("http://[fe80::1]/hook")).toThrow();
+    });
+
+    it("should reject 0.0.0.0/8, CGNAT 100.64/10, trailing-dot localhost, and single-label Docker hostnames", async () => {
+      const { validateDestinationUrl } = await import(
+        "../../../src/lib/url-validator.js"
+      );
+      for (const url of [
+        "http://0.1.2.3/hook",
+        "http://100.64.0.1/hook",
+        "http://localhost./hook",
+        "http://sub.localhost/hook",
+        "http://shared-vpn:9000/v1/openvpn/status",
+        "http://shared-redis:6379/",
+        "https://user:pass@example.com/hook",
+      ]) {
+        expect(() => validateDestinationUrl(url), `expected ${url} to throw`).toThrow();
+      }
+    });
+
+    it("resolveAndValidateUrl fails closed on DNS errors, empty responses, and private DNS targets", async () => {
+      const { resolveAndValidateUrl, UnsafeUrlError } = await import(
+        "../../../src/lib/url-validator.js"
+      );
+
+      await expect(
+        resolveAndValidateUrl("https://missing.example.com/hook", async () => {
+          throw new Error("ENOTFOUND");
+        })
+      ).rejects.toThrow(UnsafeUrlError);
+
+      await expect(
+        resolveAndValidateUrl("https://empty.example.com/hook", async () => [])
+      ).rejects.toThrow(UnsafeUrlError);
+
+      await expect(
+        resolveAndValidateUrl("https://rebind.example.com/hook", async () => [
+          { address: "::ffff:127.0.0.1", family: 6 },
+        ])
+      ).rejects.toThrow(UnsafeUrlError);
+
+      await expect(
+        resolveAndValidateUrl("https://public.example.com/hook", async () => [
+          { address: "93.184.215.14", family: 4 },
+        ])
+      ).resolves.toBe("https://public.example.com/hook");
+    });
   });
 
   describe("isPrivateIp — direct IP checks", () => {

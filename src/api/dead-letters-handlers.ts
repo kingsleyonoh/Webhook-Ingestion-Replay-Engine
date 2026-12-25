@@ -41,7 +41,7 @@ export async function handleListDeadLetters(
 ): Promise<unknown> {
   const queryParse = deadLetterListQuerySchema.safeParse(request.query);
   if (!queryParse.success) {
-    const details = queryParse.error.errors.map((e) => e.message);
+    const details = queryParse.error.issues.map((e) => e.message);
     throw new ValidationError("Invalid query parameters", details);
   }
 

@@ -11,6 +11,10 @@ import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import { setupTestDb } from "../../helpers/db.js";
 import { setupTestRedis } from "../../helpers/redis.js";
+import {
+  buildSourceCacheKey,
+  buildSlugTenantKey,
+} from "../../../src/ingestion/source-cache.js";
 
 describe("Source slug enumeration prevention (integration)", () => {
   const db = setupTestDb();
@@ -103,8 +107,11 @@ describe("Source slug enumeration prevention (integration)", () => {
       UPDATE sources SET enabled = false WHERE slug = ${cacheTestSlug} AND tenant_id = ${tenantId}
     `;
 
-    // Invalidate cache to simulate a source update
-    await redisHelper.redis.del(`source:config:${cacheTestSlug}`);
+    // Invalidate tenant-scoped cache to simulate a source update
+    await redisHelper.redis.del(
+      buildSourceCacheKey(tenantId, cacheTestSlug),
+      buildSlugTenantKey(cacheTestSlug)
+    );
 
     // Next request should see the disabled source
     const secondResponse = await app.inject({

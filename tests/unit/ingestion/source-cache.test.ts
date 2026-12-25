@@ -1,22 +1,19 @@
 /**
- * Unit tests for source config cache.
- * Tests cache get/set/invalidate operations against real Redis.
- *
- * Tests:
- * - getCachedSource returns null on cache miss
- * - setCachedSource stores config and getCachedSource returns it
- * - invalidateCachedSource removes the cache entry
- * - cache entries expire after TTL (60s)
- * - setCachedSource overwrites existing entry
+ * Unit tests for tenant-scoped source config cache.
+ * Tests cache get/set/invalidate operations and cross-tenant isolation against real Redis.
  */
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { setupTestRedis } from "../../helpers/redis.js";
 import {
   getCachedSource,
+  getCachedSourceBySlug,
   setCachedSource,
   invalidateCachedSource,
+  buildSourceCacheKey,
+  buildSlugTenantKey,
   CACHE_PREFIX,
+  SLUG_TENANT_PREFIX,
   CACHE_TTL,
 } from "../../../src/ingestion/source-cache.js";
 import type { CachedSourceConfig } from "../../../src/ingestion/source-cache.js";
@@ -24,9 +21,12 @@ import type { CachedSourceConfig } from "../../../src/ingestion/source-cache.js"
 describe("Source config cache (unit)", () => {
   const redisHelper = setupTestRedis();
 
+  const tenantA = "660e8400-e29b-41d4-a716-446655440001";
+  const tenantB = "770e8400-e29b-41d4-a716-446655440002";
+
   const sampleConfig: CachedSourceConfig = {
     id: "550e8400-e29b-41d4-a716-446655440000",
-    tenantId: "660e8400-e29b-41d4-a716-446655440001",
+    tenantId: tenantA,
     slug: "stripe-webhooks",
     signatureHeader: "x-hub-signature-256",
     signatureAlgo: "hmac-sha256",
@@ -34,68 +34,76 @@ describe("Source config cache (unit)", () => {
     enabled: true,
   };
 
-  // Clean up cache keys before each test
   beforeEach(async () => {
-    const keys = await redisHelper.redis.keys(`${CACHE_PREFIX}*`);
+    const keys = [
+      ...(await redisHelper.redis.keys(`${CACHE_PREFIX}*`)),
+      ...(await redisHelper.redis.keys(`${SLUG_TENANT_PREFIX}*`)),
+    ];
     if (keys.length > 0) {
       await redisHelper.redis.del(...keys);
     }
   });
 
   it("should return null on cache miss", async () => {
-    const result = await getCachedSource(redisHelper.redis, "nonexistent-slug");
+    const result = await getCachedSource(redisHelper.redis, tenantA, "nonexistent-slug");
     expect(result).toBeNull();
   });
 
-  it("should store config and retrieve on cache hit", async () => {
-    await setCachedSource(redisHelper.redis, sampleConfig.slug, sampleConfig);
-    const result = await getCachedSource(redisHelper.redis, sampleConfig.slug);
+  it("should store config under tenant-scoped key and retrieve on cache hit", async () => {
+    await setCachedSource(redisHelper.redis, tenantA, sampleConfig.slug, sampleConfig);
 
+    // Tenant A gets a hit
+    const result = await getCachedSource(redisHelper.redis, tenantA, sampleConfig.slug);
     expect(result).not.toBeNull();
     expect(result!.id).toBe(sampleConfig.id);
-    expect(result!.tenantId).toBe(sampleConfig.tenantId);
+    expect(result!.tenantId).toBe(tenantA);
     expect(result!.slug).toBe(sampleConfig.slug);
-    expect(result!.signatureHeader).toBe(sampleConfig.signatureHeader);
-    expect(result!.signatureAlgo).toBe(sampleConfig.signatureAlgo);
-    expect(result!.signingSecret).toBe(sampleConfig.signingSecret);
-    expect(result!.enabled).toBe(true);
+
+    // Tenant B does NOT see Tenant A's cached config
+    const otherTenantResult = await getCachedSource(redisHelper.redis, tenantB, sampleConfig.slug);
+    expect(otherTenantResult).toBeNull();
+
+    // Slug lookup resolves cleanly to Tenant A's config
+    const bySlug = await getCachedSourceBySlug(redisHelper.redis, sampleConfig.slug);
+    expect(bySlug?.tenantId).toBe(tenantA);
   });
 
-  it("should invalidate cache entry on invalidateCachedSource", async () => {
-    await setCachedSource(redisHelper.redis, sampleConfig.slug, sampleConfig);
+  it("should invalidate cache entry only for owning tenant", async () => {
+    await setCachedSource(redisHelper.redis, tenantA, sampleConfig.slug, sampleConfig);
 
-    // Confirm it exists
-    const before = await getCachedSource(redisHelper.redis, sampleConfig.slug);
-    expect(before).not.toBeNull();
+    // Tenant B attempting invalidation must NOT evict Tenant A's cache or slug index
+    await invalidateCachedSource(redisHelper.redis, tenantB, sampleConfig.slug);
+    expect(await getCachedSource(redisHelper.redis, tenantA, sampleConfig.slug)).not.toBeNull();
+    expect(await getCachedSourceBySlug(redisHelper.redis, sampleConfig.slug)).not.toBeNull();
 
-    // Invalidate
-    await invalidateCachedSource(redisHelper.redis, sampleConfig.slug);
-
-    // Confirm it's gone
-    const after = await getCachedSource(redisHelper.redis, sampleConfig.slug);
-    expect(after).toBeNull();
+    // Tenant A invalidation removes both
+    await invalidateCachedSource(redisHelper.redis, tenantA, sampleConfig.slug);
+    expect(await getCachedSource(redisHelper.redis, tenantA, sampleConfig.slug)).toBeNull();
+    expect(await getCachedSourceBySlug(redisHelper.redis, sampleConfig.slug)).toBeNull();
   });
 
   it("should set TTL on cached entries", async () => {
-    await setCachedSource(redisHelper.redis, sampleConfig.slug, sampleConfig);
+    await setCachedSource(redisHelper.redis, tenantA, sampleConfig.slug, sampleConfig);
 
-    const ttl = await redisHelper.redis.ttl(`${CACHE_PREFIX}${sampleConfig.slug}`);
-    // TTL should be set and close to CACHE_TTL (within a few seconds)
+    const ttl = await redisHelper.redis.ttl(buildSourceCacheKey(tenantA, sampleConfig.slug));
+    const slugTtl = await redisHelper.redis.ttl(buildSlugTenantKey(sampleConfig.slug));
     expect(ttl).toBeGreaterThan(0);
     expect(ttl).toBeLessThanOrEqual(CACHE_TTL);
+    expect(slugTtl).toBeGreaterThan(0);
+    expect(slugTtl).toBeLessThanOrEqual(CACHE_TTL);
   });
 
   it("should overwrite existing cache entry", async () => {
-    await setCachedSource(redisHelper.redis, sampleConfig.slug, sampleConfig);
+    await setCachedSource(redisHelper.redis, tenantA, sampleConfig.slug, sampleConfig);
 
     const updatedConfig: CachedSourceConfig = {
       ...sampleConfig,
       signatureHeader: "x-stripe-signature",
       signatureAlgo: "hmac-sha1",
     };
-    await setCachedSource(redisHelper.redis, sampleConfig.slug, updatedConfig);
+    await setCachedSource(redisHelper.redis, tenantA, sampleConfig.slug, updatedConfig);
 
-    const result = await getCachedSource(redisHelper.redis, sampleConfig.slug);
+    const result = await getCachedSource(redisHelper.redis, tenantA, sampleConfig.slug);
     expect(result!.signatureHeader).toBe("x-stripe-signature");
     expect(result!.signatureAlgo).toBe("hmac-sha1");
   });
@@ -107,9 +115,9 @@ describe("Source config cache (unit)", () => {
       signatureAlgo: null,
       signingSecret: null,
     };
-    await setCachedSource(redisHelper.redis, nullConfig.slug, nullConfig);
+    await setCachedSource(redisHelper.redis, tenantA, nullConfig.slug, nullConfig);
 
-    const result = await getCachedSource(redisHelper.redis, nullConfig.slug);
+    const result = await getCachedSource(redisHelper.redis, tenantA, nullConfig.slug);
     expect(result!.signatureHeader).toBeNull();
     expect(result!.signatureAlgo).toBeNull();
     expect(result!.signingSecret).toBeNull();

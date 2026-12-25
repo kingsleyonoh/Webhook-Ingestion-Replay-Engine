@@ -5,13 +5,17 @@
  * Uses nock to intercept outgoing HTTP requests.
  */
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import nock from "nock";
 
 import { deliverWebhook } from "../../../src/delivery/http-client.js";
 
+const publicLookup = async () => [{ address: "93.184.215.14", family: 4 }];
+
 afterEach(() => {
   nock.cleanAll();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("deliverWebhook — HTTP client", () => {
@@ -22,6 +26,7 @@ describe("deliverWebhook — HTTP client", () => {
     headers: { "content-type": "application/json" },
     payload: { event: "test.event", data: { id: 1 } },
     timeoutMs: 5000,
+    lookupFn: publicLookup,
   };
 
   describe("successful delivery", () => {
@@ -236,6 +241,100 @@ describe("deliverWebhook — HTTP client", () => {
       expect(result.statusCode).toBe(0);
       expect(result.error).toBeDefined();
       expect(result.durationMs).toBeGreaterThanOrEqual(0);
+    });
+  });
+
+  describe("redirect SSRF & bounded body security", () => {
+    it("should block 3xx redirect to private/metadata/internal hosts", async () => {
+      for (const unsafeLocation of [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/admin",
+        "http://shared-vpn:9000/v1/openvpn/status",
+      ]) {
+        nock(baseUrl)
+          .post("/hook")
+          .reply(302, "", { location: unsafeLocation });
+
+        const result = await deliverWebhook(defaultParams);
+        expect(result.statusCode).toBe(0);
+        expect(result.error).toMatch(/SSRF blocked/i);
+      }
+    });
+
+    it("should strip sensitive credentials when redirecting cross-origin", async () => {
+      const otherOrigin = "https://other.example.com";
+      nock(baseUrl)
+        .post("/hook")
+        .reply(307, "", { location: `${otherOrigin}/target` });
+
+      let receivedAuth: string | undefined;
+      let receivedDocsSecret: string | undefined;
+      nock(otherOrigin)
+        .post("/target")
+        .reply(function () {
+          receivedAuth = this.req.headers["authorization"] as string | undefined;
+          receivedDocsSecret = this.req.headers["x-klevar-docs-secret"] as string | undefined;
+          return [200, "ok"];
+        });
+
+      const result = await deliverWebhook({
+        ...defaultParams,
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer super-secret",
+          "x-klevar-docs-secret": "portal-secret",
+        },
+      });
+
+      expect(result.statusCode).toBe(200);
+      expect(receivedAuth).toBeUndefined();
+      expect(receivedDocsSecret).toBeUndefined();
+    });
+
+    it("should stop streaming response body after 4KB without buffering entire stream", async () => {
+      let chunksPulled = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled++;
+          controller.enqueue(new Uint8Array(2048).fill(65));
+        },
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+      );
+
+      const result = await deliverWebhook(defaultParams);
+
+      expect(result.statusCode).toBe(200);
+      expect(result.responseBody.length).toBe(4096);
+      expect(chunksPulled).toBeLessThanOrEqual(4);
+    });
+
+    it("should abort slow body reads when timeoutMs expires after headers arrive", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+          const signal = init?.signal;
+          const slowStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              signal?.addEventListener("abort", () => {
+                controller.error(new DOMException("Aborted", "AbortError"));
+              });
+            },
+          });
+          return Promise.resolve(new Response(slowStream, { status: 200 }));
+        })
+      );
+
+      const result = await deliverWebhook({
+        ...defaultParams,
+        timeoutMs: 120,
+      });
+
+      expect(result.statusCode).toBe(0);
+      expect(result.error).toMatch(/timeout|abort/i);
     });
   });
 });

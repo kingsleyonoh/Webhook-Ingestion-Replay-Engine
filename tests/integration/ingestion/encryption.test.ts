@@ -12,6 +12,10 @@ import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import { setupTestDb } from "../../helpers/db.js";
 import { setupTestRedis } from "../../helpers/redis.js";
+import {
+  buildSourceCacheKey,
+  buildSlugTenantKey,
+} from "../../../src/ingestion/source-cache.js";
 
 // 32 bytes = 64 hex chars
 const TEST_ENCRYPTION_KEY =
@@ -61,8 +65,11 @@ describe("Signing secret encryption (integration)", () => {
   });
 
   afterEach(async () => {
-    // Clear only THIS test's source config cache key to avoid wiping other concurrent tests' keys
-    await redisHelper.redis.del(`source:config:${sourceSlug}`);
+    // Clear only THIS test's source config cache keys to avoid wiping other concurrent tests' keys
+    await redisHelper.redis.del(
+      buildSourceCacheKey(tenantId, sourceSlug),
+      buildSlugTenantKey(sourceSlug)
+    );
   });
 
   afterAll(async () => {
@@ -182,9 +189,9 @@ describe("Signing secret encryption (integration)", () => {
       payload: rawBody,
     });
 
-    // Check what's in Redis
+    // Check what's in Redis under tenant-scoped key
     const cached = await redisHelper.redis.get(
-      `source:config:${sourceSlug}`
+      buildSourceCacheKey(tenantId, sourceSlug)
     );
     expect(cached).not.toBeNull();
 

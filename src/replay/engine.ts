@@ -4,7 +4,7 @@
  * for active destinations, update progress counters.
  */
 
-import { eq, and, gte, lte, inArray } from "drizzle-orm";
+import { eq, and, ne, gte, lte, inArray } from "drizzle-orm";
 import type { Queue } from "bullmq";
 import type { Database } from "../db/client.js";
 import type { DeliverJobData } from "../delivery/queue.js";
@@ -66,8 +66,11 @@ export async function executeReplay(params: {
 
   const replayRequestId = replayRequest!.id;
 
-  // Step 2: Query matching events (tenant-scoped, apply filters)
-  const conditions = [eq(events.tenantId, tenantId)];
+  // Step 2: Query matching events (tenant-scoped, exclude rejected failed-signature events)
+  const conditions = [
+    eq(events.tenantId, tenantId),
+    ne(events.status, "rejected"),
+  ];
 
   if (sourceId) {
     conditions.push(eq(events.sourceId, sourceId));

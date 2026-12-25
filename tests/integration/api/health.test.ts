@@ -118,6 +118,7 @@ describe("Health endpoint (integration)", () => {
           url: "/api/health",
         });
 
+        expect(response.statusCode).toBe(503);
         const body = JSON.parse(response.body);
         expect(body.status).toBe("degraded");
         expect(body.checks.database).toBe("error");
@@ -144,6 +145,7 @@ describe("Health endpoint (integration)", () => {
           url: "/api/health",
         });
 
+        expect(response.statusCode).toBe(503);
         const body = JSON.parse(response.body);
         expect(body.status).toBe("degraded");
         expect(body.checks.redis).toBe("error");

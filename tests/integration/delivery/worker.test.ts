@@ -6,7 +6,8 @@
  * Uses real DB + Redis, nock for external destination URLs.
  */
 
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import dns from "node:dns/promises";
 import nock from "nock";
 import { Queue } from "bullmq";
 import Redis from "ioredis";
@@ -35,6 +36,10 @@ describe("Delivery worker — processDeliveryJob (integration)", () => {
   const destUrl = "https://dest-worker-test.example.com";
 
   beforeAll(async () => {
+    vi.spyOn(dns, "lookup").mockResolvedValue([
+      { address: "93.184.215.14", family: 4 },
+    ] as never);
+
     redis = new Redis(REDIS_URL);
     queue = createDeliveryQueue(REDIS_URL);
 
@@ -67,6 +72,7 @@ describe("Delivery worker — processDeliveryJob (integration)", () => {
     await db.sql`DELETE FROM tenants WHERE id = ${tenantId}`;
     await queue.close();
     await redis.quit();
+    vi.restoreAllMocks();
   });
 
   /**
