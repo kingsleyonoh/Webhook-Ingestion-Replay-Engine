@@ -36,12 +36,19 @@ export interface DeliveryResult {
   error?: string;
 }
 
+const SENSITIVE_REDIRECT_HEADER_PATTERN =
+  /(?:secret|token|auth|api[-_]?key|sig|cookie|passwd|password|credential)/i;
+
 function stripSensitiveHeaders(
   headers: Record<string, string>
 ): Record<string, string> {
   const cleaned: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
-    if (!SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+    const lower = key.toLowerCase();
+    if (
+      !SENSITIVE_REDIRECT_HEADERS.has(lower) &&
+      !SENSITIVE_REDIRECT_HEADER_PATTERN.test(lower)
+    ) {
       cleaned[key] = value;
     }
   }

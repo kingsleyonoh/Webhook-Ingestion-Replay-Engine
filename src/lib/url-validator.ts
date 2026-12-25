@@ -175,6 +175,18 @@ function isPrivateIpv6(ip: string): boolean {
     return isPrivateIpv4(v4Str);
   }
 
+  // ::ffff:0:0:0/96 (IPv4-translated IPv6, RFC 2765)
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0xffff &&
+    groups[5] === 0
+  ) {
+    return true;
+  }
+
   // IPv4-compatible IPv6 (::/96)
   if (firstFiveZero && groups[5] === 0) {
     return true;
@@ -182,6 +194,24 @@ function isPrivateIpv6(ip: string): boolean {
 
   // NAT64 prefixes 64:ff9b::/96 and 64:ff9b:1::/48
   if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    return true;
+  }
+
+  // 6to4 prefix 2002::/16 (RFC 3056, embeds IPv4 in groups[1..2])
+  if (groups[0] === 0x2002) {
+    return true;
+  }
+
+  // Teredo tunneling prefix 2001::/32 (RFC 4380)
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) {
+    return true;
+  }
+
+  // ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
+  if (
+    groups[0] === 0x2001 &&
+    ((groups[1]! & 0xfff0) === 0x0010 || (groups[1]! & 0xfff0) === 0x0020)
+  ) {
     return true;
   }
 
@@ -266,9 +296,9 @@ export function validateDestinationUrl(url: string): void {
     );
   }
 
-  // Normalize hostname (strip brackets and trailing DNS root dot)
+  // Normalize hostname (strip brackets and trailing DNS root dots)
   const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const hostname = rawHost.endsWith(".") ? rawHost.slice(0, -1) : rawHost;
+  const hostname = rawHost.replace(/\.+$/, "");
 
   if (!hostname) {
     throw new UnsafeUrlError("Invalid URL: missing hostname");
@@ -318,7 +348,7 @@ export async function resolveAndValidateUrl(
 
   const parsed = new URL(url);
   const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const hostname = rawHost.endsWith(".") ? rawHost.slice(0, -1) : rawHost;
+  const hostname = rawHost.replace(/\.+$/, "");
 
   // If hostname is already a validated public IP literal, done
   if (net.isIP(hostname) !== 0) {

@@ -381,5 +381,45 @@ describe("Signature Verification (src/ingestion/signature.ts)", () => {
 
       expect(result).toBe(false);
     });
+
+    it("should reject duplicate t= replay-smuggling headers and mismatched caller timestampMs", async () => {
+      const { verifySignature, extractTimestampFromHeader } = await import(
+        "../../../src/ingestion/signature.js"
+      );
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const staleSec = nowSec - 3600;
+      const staleSig = crypto
+        .createHmac("sha256", signingSecret)
+        .update(Buffer.concat([Buffer.from(`${staleSec}.`, "utf8"), rawBody]))
+        .digest("hex");
+
+      // Attempt to bypass replay window by prepending a fresh t= ahead of the stale signed t=
+      const smuggledHeader = `t=${nowSec},t=${staleSec},v1=${staleSig}`;
+      expect(extractTimestampFromHeader(smuggledHeader)).toBeUndefined();
+      expect(
+        verifySignature({
+          rawBody,
+          signatureHeader: smuggledHeader,
+          signingSecret,
+          algorithm: "hmac-sha256",
+          timestampMs: nowSec * 1000,
+          toleranceMs: 300_000,
+        })
+      ).toBe(false);
+
+      // Even with a single stale t= in header, a forged fresh caller timestampMs must fail
+      const staleHeader = `t=${staleSec},v1=${staleSig}`;
+      expect(
+        verifySignature({
+          rawBody,
+          signatureHeader: staleHeader,
+          signingSecret,
+          algorithm: "hmac-sha256",
+          timestampMs: nowSec * 1000,
+          toleranceMs: 300_000,
+        })
+      ).toBe(false);
+    });
   });
 });
