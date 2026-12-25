@@ -307,7 +307,7 @@ describe("POST /api/sources — tenant scoping (integration)", () => {
     await app.close();
   });
 
-  it("should allow same slug across different tenants", async () => {
+  it("should reject duplicate slug across different tenants to prevent cross-tenant hijack", async () => {
     const slug = `shared-slug-${Date.now()}`;
 
     const resA = await app.inject({
@@ -332,8 +332,8 @@ describe("POST /api/sources — tenant scoping (integration)", () => {
       },
       payload: { name: "Shared Source B", slug },
     });
-    expect(resB.statusCode).toBe(201);
+    expect(resB.statusCode).toBe(409);
     const bodyB = JSON.parse(resB.body);
-    expect(bodyB.source.tenant_id).toBe(tenantBId);
+    expect(bodyB.error.code).toBe("DUPLICATE_SOURCE");
   });
 });

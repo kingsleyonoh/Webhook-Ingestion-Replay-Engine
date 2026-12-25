@@ -61,6 +61,19 @@ function getMatchedDestinationIds(payload: unknown): Set<string> | null {
  * 6. On failure + at max_retries: mark as dead_letter
  * 7. After success: check all destinations → update event status
  */
+function stripInternalRoutingFields(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
+  const obj = payload as Record<string, unknown>;
+  if (!("_matched_destination_ids" in obj)) {
+    return payload;
+  }
+  const { _matched_destination_ids: _ignored, ...clean } = obj;
+  void _ignored;
+  return clean;
+}
+
 export async function processDeliveryJob(
   data: DeliverJobData,
   config: WorkerConfig
@@ -105,7 +118,7 @@ export async function processDeliveryJob(
         "content-type": "application/json",
         ...destHeaders,
       },
-      payload: event.payload,
+      payload: stripInternalRoutingFields(event.payload),
       timeoutMs: destination.timeout_ms,
     });
 

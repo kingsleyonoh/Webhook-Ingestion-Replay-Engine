@@ -59,6 +59,7 @@ export const sources = pgTable(
   (t) => [
     unique("sources_tenant_id_name_unique").on(t.tenantId, t.name),
     unique("sources_tenant_id_slug_unique").on(t.tenantId, t.slug),
+    unique("sources_slug_unique").on(t.slug),
     index("sources_tenant_id_idx").on(t.tenantId),
   ]
 );

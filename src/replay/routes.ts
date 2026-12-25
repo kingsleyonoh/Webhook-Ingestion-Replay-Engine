@@ -96,7 +96,7 @@ async function handleCreateReplay(
 ): Promise<unknown> {
   const bodyParse = createReplayBodySchema.safeParse(request.body ?? {});
   if (!bodyParse.success) {
-    const details = bodyParse.error.errors.map((e) => e.message);
+    const details = bodyParse.error.issues.map((e) => e.message);
     throw new ValidationError("Invalid replay request", details);
   }
 

@@ -27,7 +27,7 @@ import {
 /** Request body schema for tenant registration */
 const registerBodySchema = z.object({
   name: z
-    .string({ required_error: "name is required" })
+    .string()
     .trim()
     .min(1, "name must not be empty"),
 });
@@ -65,7 +65,7 @@ async function tenantRoutes(app: FastifyInstance): Promise<void> {
       // Validate request body
       const parseResult = registerBodySchema.safeParse(request.body);
       if (!parseResult.success) {
-        const details = parseResult.error.errors.map(
+        const details = parseResult.error.issues.map(
           (e) => e.message
         );
         throw new ValidationError(

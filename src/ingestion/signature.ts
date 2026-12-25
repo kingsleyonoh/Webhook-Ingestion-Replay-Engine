@@ -1,8 +1,10 @@
 /**
  * Signature verification for incoming webhooks.
- * Section 5.1 step 4, Section 6 — HMAC, RSA-SHA256, and `none` algorithms.
+ * Supports HMAC-SHA256 (raw hex, sha256=<hex>, Stripe t=<ts>,v1=<hex>),
+ * HMAC-SHA1 (raw hex, sha1=<hex>), RSA-SHA256 (base64 PKCS#1 v1.5), and `none`.
  *
- * Uses timing-safe comparison to prevent timing attacks.
+ * Uses timing-safe comparison and fails closed on unknown algorithms or
+ * missing credentials.
  */
 
 import crypto from "node:crypto";
@@ -14,13 +16,19 @@ export interface VerifySignatureParams {
   algorithm: "hmac-sha256" | "hmac-sha1" | "rsa-sha256" | "none";
   /** Extracted timestamp from header (milliseconds since epoch). */
   timestampMs?: number;
-  /** Max signature age in ms (default 300000 = 5 min). Set to 0 to disable. */
+  /** Max signature age/skew in ms (default 300000 = 5 min). Set to 0 to disable. */
   toleranceMs?: number;
+}
+
+interface ParsedStripeSignature {
+  timestampRaw: string;
+  timestampMs: number;
+  v1Signatures: string[];
 }
 
 /**
  * Strip common algorithm prefixes from signature headers.
- * GitHub sends `sha1=abc123`, Stripe may send `sha256=abc123`.
+ * GitHub sends `sha1=abc123` / `sha256=abc123`.
  */
 function stripPrefix(signature: string): string {
   if (signature.startsWith("sha256=")) {
@@ -30,6 +38,59 @@ function stripPrefix(signature: string): string {
     return signature.slice(5);
   }
   return signature;
+}
+
+/**
+ * Parse a Stripe-style `Stripe-Signature` header (`t=<unix_seconds>,v1=<hex>[,v1=<hex>...]`).
+ * Returns null if the header is not in Stripe format.
+ */
+export function parseStripeSignatureHeader(
+  headerValue: string
+): ParsedStripeSignature | null {
+  if (!headerValue || !headerValue.includes("t=") || !headerValue.includes("v1=")) {
+    return null;
+  }
+
+  let timestampRaw: string | null = null;
+  const v1Signatures: string[] = [];
+
+  for (const part of headerValue.split(",")) {
+    const trimmed = part.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+
+    if (key === "t" && /^\d+$/.test(val)) {
+      timestampRaw = val;
+    } else if (key === "v1" && val.length > 0) {
+      v1Signatures.push(val);
+    }
+  }
+
+  if (!timestampRaw || v1Signatures.length === 0) {
+    return null;
+  }
+
+  const seconds = Number(timestampRaw);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+
+  return {
+    timestampRaw,
+    timestampMs: seconds * 1000,
+    v1Signatures,
+  };
+}
+
+function timingSafeHexEqual(expectedHex: string, providedHex: string): boolean {
+  const expectedBuf = Buffer.from(expectedHex.toLowerCase(), "utf8");
+  const providedBuf = Buffer.from(providedHex.toLowerCase(), "utf8");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 function verifyRsaSha256(
@@ -79,14 +140,21 @@ export function verifySignature(params: VerifySignatureParams): boolean {
     return false;
   }
 
-  // Timestamp tolerance check: reject stale signatures
+  const stripeParsed =
+    algorithm === "hmac-sha256"
+      ? parseStripeSignatureHeader(signatureHeader)
+      : null;
+
+  const effectiveTimestampMs = timestampMs ?? stripeParsed?.timestampMs;
+
+  // Timestamp tolerance check: reject both stale AND far-future signatures
   if (
-    timestampMs !== undefined &&
+    effectiveTimestampMs !== undefined &&
     toleranceMs !== undefined &&
     toleranceMs > 0
   ) {
-    const age = Date.now() - timestampMs;
-    if (age > toleranceMs) {
+    const skew = Math.abs(Date.now() - effectiveTimestampMs);
+    if (skew > toleranceMs) {
       return false;
     }
   }
@@ -95,8 +163,31 @@ export function verifySignature(params: VerifySignatureParams): boolean {
     return verifyRsaSha256(rawBody, signatureHeader, signingSecret);
   }
 
-  // Map algorithm name to Node.js crypto algorithm
-  const cryptoAlgo = algorithm === "hmac-sha256" ? "sha256" : "sha1";
+  // Stripe t=<ts>,v1=<hex> scheme: HMAC-SHA256 over `${t}.${rawBody}`
+  if (stripeParsed) {
+    const signedPayload = Buffer.concat([
+      Buffer.from(`${stripeParsed.timestampRaw}.`, "utf8"),
+      rawBody,
+    ]);
+    const expectedHex = crypto
+      .createHmac("sha256", signingSecret)
+      .update(signedPayload)
+      .digest("hex");
+
+    return stripeParsed.v1Signatures.some((sig) =>
+      timingSafeHexEqual(expectedHex, sig)
+    );
+  }
+
+  // Explicit algorithm mapping — fail closed on any unknown algorithm
+  let cryptoAlgo: "sha256" | "sha1";
+  if (algorithm === "hmac-sha256") {
+    cryptoAlgo = "sha256";
+  } else if (algorithm === "hmac-sha1") {
+    cryptoAlgo = "sha1";
+  } else {
+    return false;
+  }
 
   const expectedHex = crypto
     .createHmac(cryptoAlgo, signingSecret)
@@ -105,15 +196,7 @@ export function verifySignature(params: VerifySignatureParams): boolean {
 
   const providedHex = stripPrefix(signatureHeader);
 
-  // Lengths must match for timingSafeEqual
-  const expectedBuf = Buffer.from(expectedHex, "utf8");
-  const providedBuf = Buffer.from(providedHex, "utf8");
-
-  if (expectedBuf.length !== providedBuf.length) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  return timingSafeHexEqual(expectedHex, providedHex);
 }
 
 /**
@@ -130,7 +213,7 @@ export function extractTimestampFromHeader(
   }
 
   // Stripe format: t=<unix_seconds>,v1=<sig>
-  const match = headerValue.match(/^t=(\d+),/);
+  const match = headerValue.match(/(?:^|,\s*)t=(\d+)(?:,|$)/);
   if (!match) {
     return undefined;
   }

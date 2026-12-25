@@ -260,4 +260,126 @@ describe("Signature Verification (src/ingestion/signature.ts)", () => {
       expect(result).toBe(true);
     });
   });
+
+  describe("Stripe t=...,v1= signature verification", () => {
+    it("should accept a valid Stripe t=...,v1=... signature over `${t}.${rawBody}`", async () => {
+      const { verifySignature } = await import(
+        "../../../src/ingestion/signature.js"
+      );
+
+      const ts = Math.floor(Date.now() / 1000);
+      const signedPayload = Buffer.concat([
+        Buffer.from(`${ts}.`, "utf8"),
+        rawBody,
+      ]);
+      const v1 = crypto
+        .createHmac("sha256", signingSecret)
+        .update(signedPayload)
+        .digest("hex");
+
+      const result = verifySignature({
+        rawBody,
+        signatureHeader: `t=${ts},v1=${v1}`,
+        signingSecret,
+        algorithm: "hmac-sha256",
+        toleranceMs: 300_000,
+      });
+
+      expect(result).toBe(true);
+    });
+
+    it("should accept when any of multiple v1 signatures matches (key rotation)", async () => {
+      const { verifySignature } = await import(
+        "../../../src/ingestion/signature.js"
+      );
+
+      const ts = Math.floor(Date.now() / 1000);
+      const signedPayload = Buffer.concat([
+        Buffer.from(`${ts}.`, "utf8"),
+        rawBody,
+      ]);
+      const validV1 = crypto
+        .createHmac("sha256", signingSecret)
+        .update(signedPayload)
+        .digest("hex");
+
+      const result = verifySignature({
+        rawBody,
+        signatureHeader: `t=${ts},v1=${"0".repeat(64)},v1=${validV1}`,
+        signingSecret,
+        algorithm: "hmac-sha256",
+        toleranceMs: 300_000,
+      });
+
+      expect(result).toBe(true);
+    });
+
+    it("should reject Stripe signature with tampered body, stale timestamp, or far-future timestamp", async () => {
+      const { verifySignature } = await import(
+        "../../../src/ingestion/signature.js"
+      );
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sign = (ts: number, body: Buffer) =>
+        crypto
+          .createHmac("sha256", signingSecret)
+          .update(Buffer.concat([Buffer.from(`${ts}.`, "utf8"), body]))
+          .digest("hex");
+
+      // Tampered body
+      expect(
+        verifySignature({
+          rawBody: Buffer.from('{"tampered":true}'),
+          signatureHeader: `t=${nowSec},v1=${sign(nowSec, rawBody)}`,
+          signingSecret,
+          algorithm: "hmac-sha256",
+          toleranceMs: 300_000,
+        })
+      ).toBe(false);
+
+      // Stale timestamp (10 min old)
+      const oldTs = nowSec - 600;
+      expect(
+        verifySignature({
+          rawBody,
+          signatureHeader: `t=${oldTs},v1=${sign(oldTs, rawBody)}`,
+          signingSecret,
+          algorithm: "hmac-sha256",
+          toleranceMs: 300_000,
+        })
+      ).toBe(false);
+
+      // Far-future timestamp (10 min ahead)
+      const futureTs = nowSec + 600;
+      expect(
+        verifySignature({
+          rawBody,
+          signatureHeader: `t=${futureTs},v1=${sign(futureTs, rawBody)}`,
+          signingSecret,
+          algorithm: "hmac-sha256",
+          toleranceMs: 300_000,
+        })
+      ).toBe(false);
+    });
+
+    it("should fail closed on unknown algorithm instead of downgrading to sha1", async () => {
+      const { verifySignature } = await import(
+        "../../../src/ingestion/signature.js"
+      );
+
+      const sha1Sig = crypto
+        .createHmac("sha1", signingSecret)
+        .update(rawBody)
+        .digest("hex");
+
+      const result = verifySignature({
+        rawBody,
+        signatureHeader: sha1Sig,
+        signingSecret,
+        algorithm: "hmac-sha512" as unknown as "hmac-sha256",
+      });
+
+      expect(result).toBe(false);
+    });
+  });
 });

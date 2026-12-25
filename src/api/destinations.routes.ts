@@ -1,7 +1,8 @@
 /**
- * Destination management routes — add/remove delivery destinations.
+ * Destination management routes — add, update, and remove delivery destinations.
  * POST   /api/sources/:id/destinations          — add destination
- * DELETE /api/sources/:id/destinations/:destId   — remove destination
+ * PATCH  /api/sources/:id/destinations/:destId  — update destination (CD-02)
+ * DELETE /api/sources/:id/destinations/:destId  — remove destination
  *
  * Auth: API key required (X-API-Key header)
  */
@@ -29,27 +30,49 @@ const sourceDestParamSchema = z.object({
   destId: z.string().uuid("Destination ID must be a valid UUID"),
 });
 
+const allowedMethodSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .pipe(z.enum(["POST", "PUT", "PATCH"]));
+
 /** Request body schema for destination creation */
 const createDestinationBodySchema = z.object({
-  url: z
-    .string({ required_error: "url is required" })
-    .trim()
-    .min(1, "url must not be empty"),
-  method: z.string().trim().toUpperCase().default("POST").optional(),
-  headers: z.record(z.string()).optional(),
-  timeout_ms: z.number().int().positive().optional(),
-  max_retries: z.number().int().min(0).optional(),
-  backoff_base_ms: z.number().int().positive().optional(),
+  url: z.string().trim().min(1, "url must not be empty"),
+  method: allowedMethodSchema.optional().default("POST"),
+  headers: z.record(z.string(), z.string()).optional(),
+  timeout_ms: z.number().int().positive().max(30_000).optional(),
+  max_retries: z.number().int().min(0).max(10).optional(),
+  backoff_base_ms: z.number().int().positive().max(60_000).optional(),
 });
 
-async function destinationRoutes(
-  app: FastifyInstance
-): Promise<void> {
+/** Request body schema for destination partial update (PATCH) */
+const updateDestinationBodySchema = z
+  .object({
+    url: z.string().trim().min(1, "url must not be empty").optional(),
+    method: allowedMethodSchema.optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    timeout_ms: z.number().int().positive().max(30_000).optional(),
+    max_retries: z.number().int().min(0).max(10).optional(),
+    backoff_base_ms: z.number().int().positive().max(60_000).optional(),
+    enabled: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.url !== undefined ||
+      data.method !== undefined ||
+      data.headers !== undefined ||
+      data.timeout_ms !== undefined ||
+      data.max_retries !== undefined ||
+      data.backoff_base_ms !== undefined ||
+      data.enabled !== undefined,
+    { message: "At least one updatable field is required" }
+  );
+
+async function destinationRoutes(app: FastifyInstance): Promise<void> {
   const databaseUrl = process.env["DATABASE_URL"];
   if (!databaseUrl) {
-    throw new Error(
-      "DATABASE_URL not set — destination routes require DB"
-    );
+    throw new Error("DATABASE_URL not set — destination routes require DB");
   }
 
   const sqlClient: SqlClient = createSqlClient(databaseUrl, { max: 3 });
@@ -67,6 +90,14 @@ async function destinationRoutes(
       { config: { rateLimit: RATE_LIMITS.destinationsCreate } },
       async (request, reply) => {
         return handleCreateDestination(db, request, reply);
+      }
+    );
+
+    instance.patch(
+      "/api/sources/:id/destinations/:destId",
+      { config: { rateLimit: RATE_LIMITS.sourcesUpdate } },
+      async (request, reply) => {
+        return handleUpdateDestination(db, request, reply);
       }
     );
 
@@ -91,7 +122,6 @@ async function handleCreateDestination(
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<unknown> {
-  // Validate source ID param
   const paramParse = uuidParamSchema.safeParse(request.params);
   if (!paramParse.success) {
     throw new ValidationError("Invalid source ID", [
@@ -102,14 +132,10 @@ async function handleCreateDestination(
   const { id: sourceId } = paramParse.data;
   const tenantId = request.tenantId;
 
-  // Validate body
   const bodyParse = createDestinationBodySchema.safeParse(request.body);
   if (!bodyParse.success) {
-    const details = bodyParse.error.errors.map((e) => e.message);
-    throw new ValidationError(
-      "Invalid destination creation request",
-      details
-    );
+    const details = bodyParse.error.issues.map((e) => e.message);
+    throw new ValidationError("Invalid destination creation request", details);
   }
 
   // SSRF protection: validate destination URL before persisting
@@ -119,23 +145,15 @@ async function handleCreateDestination(
   const sourceCheck = await db
     .select({ id: sources.id })
     .from(sources)
-    .where(
-      and(eq(sources.id, sourceId), eq(sources.tenantId, tenantId))
-    )
+    .where(and(eq(sources.id, sourceId), eq(sources.tenantId, tenantId)))
     .limit(1);
 
   if (sourceCheck.length === 0) {
     throw new SourceNotFoundError(sourceId);
   }
 
-  const {
-    url,
-    method,
-    headers,
-    timeout_ms,
-    max_retries,
-    backoff_base_ms,
-  } = bodyParse.data;
+  const { url, method, headers, timeout_ms, max_retries, backoff_base_ms } =
+    bodyParse.data;
 
   const result = await db
     .insert(destinations)
@@ -183,22 +201,106 @@ async function handleCreateDestination(
   });
 }
 
-async function handleDeleteDestination(
+async function handleUpdateDestination(
   db: Database,
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<unknown> {
-  // Validate path params
   const paramParse = sourceDestParamSchema.safeParse(request.params);
   if (!paramParse.success) {
-    const details = paramParse.error.errors.map((e) => e.message);
+    const details = paramParse.error.issues.map((e) => e.message);
     throw new ValidationError("Invalid path parameters", details);
   }
 
   const { id: sourceId, destId } = paramParse.data;
   const tenantId = request.tenantId;
 
-  // Delete destination only if it belongs to this tenant + source
+  const bodyParse = updateDestinationBodySchema.safeParse(request.body ?? {});
+  if (!bodyParse.success) {
+    const details = bodyParse.error.issues.map((e) => e.message);
+    throw new ValidationError("Invalid destination update request", details);
+  }
+
+  const data = bodyParse.data;
+
+  if (data.url !== undefined) {
+    validateDestinationUrl(data.url);
+  }
+
+  const setClause: Record<string, unknown> = {
+    updatedAt: new Date(),
+  };
+  if (data.url !== undefined) setClause.url = data.url;
+  if (data.method !== undefined) setClause.method = data.method;
+  if (data.headers !== undefined) setClause.headers = data.headers;
+  if (data.timeout_ms !== undefined) setClause.timeoutMs = data.timeout_ms;
+  if (data.max_retries !== undefined) setClause.maxRetries = data.max_retries;
+  if (data.backoff_base_ms !== undefined)
+    setClause.backoffBaseMs = data.backoff_base_ms;
+  if (data.enabled !== undefined) setClause.enabled = data.enabled;
+
+  const result = await db
+    .update(destinations)
+    .set(setClause)
+    .where(
+      and(
+        eq(destinations.id, destId),
+        eq(destinations.sourceId, sourceId),
+        eq(destinations.tenantId, tenantId)
+      )
+    )
+    .returning({
+      id: destinations.id,
+      tenantId: destinations.tenantId,
+      sourceId: destinations.sourceId,
+      url: destinations.url,
+      method: destinations.method,
+      headers: destinations.headers,
+      timeoutMs: destinations.timeoutMs,
+      maxRetries: destinations.maxRetries,
+      backoffBaseMs: destinations.backoffBaseMs,
+      enabled: destinations.enabled,
+      createdAt: destinations.createdAt,
+      updatedAt: destinations.updatedAt,
+    });
+
+  const dest = result[0];
+  if (!dest) {
+    throw new DestinationNotFoundError(destId);
+  }
+
+  return reply.status(200).send({
+    destination: {
+      id: dest.id,
+      tenant_id: dest.tenantId,
+      source_id: dest.sourceId,
+      url: dest.url,
+      method: dest.method,
+      headers: dest.headers,
+      timeout_ms: dest.timeoutMs,
+      max_retries: dest.maxRetries,
+      backoff_base_ms: dest.backoffBaseMs,
+      enabled: dest.enabled,
+      created_at: dest.createdAt.toISOString(),
+      updated_at: dest.updatedAt.toISOString(),
+    },
+  });
+}
+
+async function handleDeleteDestination(
+  db: Database,
+  request: FastifyRequest,
+  reply: FastifyReply
+): Promise<unknown> {
+  const paramParse = sourceDestParamSchema.safeParse(request.params);
+  if (!paramParse.success) {
+    const details = paramParse.error.issues.map((e) => e.message);
+    throw new ValidationError("Invalid path parameters", details);
+  }
+
+  const { id: sourceId, destId } = paramParse.data;
+  const tenantId = request.tenantId;
+
   const result = await db
     .delete(destinations)
     .where(

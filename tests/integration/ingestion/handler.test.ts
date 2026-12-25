@@ -175,6 +175,71 @@ describe("POST /webhooks/:sourceSlug (integration)", () => {
     expect(events).toHaveLength(1);
     expect(events[0]!.status).toBe("pending");
   });
+
+  it("should not return 500 on duplicate rejected webhooks and must not poison valid idempotency key", async () => {
+    const payload = JSON.stringify({ event: "poison.test", data: { id: 777 } });
+    const rawBody = Buffer.from(payload);
+
+    // Two identical forged requests with invalid signatures must both return 401 (never 500)
+    for (let i = 0; i < 2; i++) {
+      const badRes = await app.inject({
+        method: "POST",
+        url: `/webhooks/${sourceSlug}`,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": "forged-bad-signature",
+        },
+        payload: rawBody,
+      });
+      expect(badRes.statusCode).toBe(401);
+    }
+
+    // Legitimate signed webhook with the exact same body must STILL be accepted (not dropped as duplicate)
+    const validSig = crypto
+      .createHmac("sha256", signingSecret)
+      .update(rawBody)
+      .digest("hex");
+
+    const goodRes = await app.inject({
+      method: "POST",
+      url: `/webhooks/${sourceSlug}`,
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": validSig,
+      },
+      payload: rawBody,
+    });
+    expect(goodRes.statusCode).toBe(200);
+    const body = JSON.parse(goodRes.body);
+    expect(body.status).toBe("accepted");
+    expect(body.eventId).toBeTruthy();
+    // Dedicated ingestion rate limit header (1000/min) is attached
+    expect(goodRes.headers["x-ratelimit-limit"]).toBe("1000");
+  });
+
+  it("should accept valid Stripe t=...,v1=... signature and tenant-scoped ingestion route", async () => {
+    const payload = JSON.stringify({ event: "invoice.paid", data: { id: "in_123" } });
+    const rawBody = Buffer.from(payload);
+    const ts = Math.floor(Date.now() / 1000);
+    const v1 = crypto
+      .createHmac("sha256", signingSecret)
+      .update(Buffer.concat([Buffer.from(`${ts}.`, "utf8"), rawBody]))
+      .digest("hex");
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/webhooks/${tenantId}/${sourceSlug}`,
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": `t=${ts},v1=${v1}`,
+      },
+      payload: rawBody,
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.status).toBe("accepted");
+  });
 });
 
 describe("POST /webhooks/:sourceSlug — no signature source (integration)", () => {

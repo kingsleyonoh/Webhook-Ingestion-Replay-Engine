@@ -226,4 +226,128 @@ describe("POST /api/sources/:id/destinations (integration)", () => {
     expect(dbResult[0]!.source_id).toBe(sourceId);
     expect(dbResult[0]!.url).toBe("https://example.com/persist-check");
   });
+
+  describe("PATCH /api/sources/:id/destinations/:destId (CD-02)", () => {
+    it("should update url and enabled flag and return 200", async () => {
+      const createRes = await app.inject({
+        method: "POST",
+        url: `/api/sources/${sourceId}/destinations`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: { url: "https://example.com/original" },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const destId = JSON.parse(createRes.body).destination.id as string;
+      createdDestIds.push(destId);
+
+      const patchRes = await app.inject({
+        method: "PATCH",
+        url: `/api/sources/${sourceId}/destinations/${destId}`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: {
+          url: "https://example.com/updated",
+          enabled: false,
+        },
+      });
+
+      expect(patchRes.statusCode).toBe(200);
+      const body = JSON.parse(patchRes.body);
+      expect(body.destination.id).toBe(destId);
+      expect(body.destination.url).toBe("https://example.com/updated");
+      expect(body.destination.enabled).toBe(false);
+      expect(body.destination.updated_at).toBeTruthy();
+
+      const rows = await db.sql`
+        SELECT url, enabled FROM destinations WHERE id = ${destId}
+      `;
+      expect(rows[0]!.url).toBe("https://example.com/updated");
+      expect(rows[0]!.enabled).toBe(false);
+    });
+
+    it("should reject unsafe SSRF url on PATCH with 400 UNSAFE_URL", async () => {
+      const createRes = await app.inject({
+        method: "POST",
+        url: `/api/sources/${sourceId}/destinations`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: { url: "https://example.com/safe-before-patch" },
+      });
+      const destId = JSON.parse(createRes.body).destination.id as string;
+      createdDestIds.push(destId);
+
+      const patchRes = await app.inject({
+        method: "PATCH",
+        url: `/api/sources/${sourceId}/destinations/${destId}`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: { url: "http://169.254.169.254/latest/meta-data/" },
+      });
+
+      expect(patchRes.statusCode).toBe(400);
+      expect(JSON.parse(patchRes.body).error.code).toBe("UNSAFE_URL");
+    });
+
+    it("should return 404 when updating another tenant's destination", async () => {
+      const createRes = await app.inject({
+        method: "POST",
+        url: `/api/sources/${sourceId}/destinations`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: { url: "https://example.com/tenant-a-dest" },
+      });
+      const destId = JSON.parse(createRes.body).destination.id as string;
+      createdDestIds.push(destId);
+
+      const patchRes = await app.inject({
+        method: "PATCH",
+        url: `/api/sources/${sourceId}/destinations/${destId}`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantBApiKey,
+        },
+        payload: { enabled: false },
+      });
+
+      expect(patchRes.statusCode).toBe(404);
+      expect(JSON.parse(patchRes.body).error.code).toBe("DESTINATION_NOT_FOUND");
+    });
+
+    it("should return 400 when PATCH body has no updatable fields", async () => {
+      const createRes = await app.inject({
+        method: "POST",
+        url: `/api/sources/${sourceId}/destinations`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: { url: "https://example.com/empty-patch" },
+      });
+      const destId = JSON.parse(createRes.body).destination.id as string;
+      createdDestIds.push(destId);
+
+      const patchRes = await app.inject({
+        method: "PATCH",
+        url: `/api/sources/${sourceId}/destinations/${destId}`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": tenantApiKey,
+        },
+        payload: {},
+      });
+
+      expect(patchRes.statusCode).toBe(400);
+      expect(JSON.parse(patchRes.body).error.code).toBe("VALIDATION_ERROR");
+    });
+  });
 });

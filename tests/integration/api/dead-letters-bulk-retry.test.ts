@@ -7,11 +7,9 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import { setupTestDb } from "../../helpers/db.js";
-import { setupTestRedis } from "../../helpers/redis.js";
 
 describe("POST /api/dead-letters/bulk-retry (integration)", () => {
   const db = setupTestDb();
-  const testRedis = setupTestRedis();
   let app: FastifyInstance;
   let tenantApiKey: string;
   let tenantId: string;
@@ -117,9 +115,6 @@ describe("POST /api/dead-letters/bulk-retry (integration)", () => {
       RETURNING id
     `;
     deadLetterId3 = dl3[0]!.id as string;
-
-    // Clear BullMQ queue
-    await testRedis.redis.flushdb();
   });
 
   afterAll(async () => {
@@ -165,7 +160,6 @@ describe("POST /api/dead-letters/bulk-retry (integration)", () => {
       UPDATE deliveries SET status = 'dead_letter', attempt = 5
       WHERE id IN (${deadLetterId1}, ${deadLetterId2}, ${deadLetterId3})
     `;
-    await testRedis.redis.flushdb();
 
     const response = await app.inject({
       method: "POST",
@@ -199,7 +193,6 @@ describe("POST /api/dead-letters/bulk-retry (integration)", () => {
       UPDATE deliveries SET status = 'dead_letter', attempt = 5
       WHERE id IN (${deadLetterId1}, ${deadLetterId2}, ${deadLetterId3})
     `;
-    await testRedis.redis.flushdb();
 
     const response = await app.inject({
       method: "POST",
@@ -223,7 +216,6 @@ describe("POST /api/dead-letters/bulk-retry (integration)", () => {
       UPDATE deliveries SET status = 'dead_letter', attempt = 5
       WHERE id IN (${deadLetterId1}, ${deadLetterId2}, ${deadLetterId3})
     `;
-    await testRedis.redis.flushdb();
 
     const response = await app.inject({
       method: "POST",

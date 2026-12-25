@@ -54,7 +54,7 @@ async function healthRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get("/api/health", async (_request, reply) => {
+  app.get("/api/health", { config: { rateLimit: false } }, async (_request, reply) => {
     let dbStatus: "ok" | "error" = "error";
     let redisStatus: "ok" | "error" = "error";
     let queueDepth = 0;
@@ -95,8 +95,9 @@ async function healthRoutes(app: FastifyInstance): Promise<void> {
 
     const overallStatus =
       dbStatus === "ok" && redisStatus === "ok" ? "ok" : "degraded";
+    const statusCode = overallStatus === "ok" ? 200 : 503;
 
-    return reply.send({
+    return reply.status(statusCode).send({
       status: overallStatus,
       uptime: process.uptime(),
       version: APP_VERSION,

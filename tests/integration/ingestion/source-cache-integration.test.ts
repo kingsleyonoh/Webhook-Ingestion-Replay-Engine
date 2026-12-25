@@ -13,7 +13,10 @@ import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import Redis from "ioredis";
 import { setupTestDb } from "../../helpers/db.js";
-import { CACHE_PREFIX } from "../../../src/ingestion/source-cache.js";
+import {
+  buildSourceCacheKey,
+  buildSlugTenantKey,
+} from "../../../src/ingestion/source-cache.js";
 
 describe("Source config cache integration (ingestion + source update)", () => {
   const db = setupTestDb();
@@ -57,14 +60,14 @@ describe("Source config cache integration (ingestion + source update)", () => {
     sourceId = sourceResult[0]!.id as string;
   });
 
-  // Clear only THIS test's cache key before each test to avoid wiping other concurrent tests' keys
+  // Clear only THIS test's cache keys before each test to avoid wiping other concurrent tests' keys
   beforeEach(async () => {
-    await redis.del(`${CACHE_PREFIX}${sourceSlug}`);
+    await redis.del(buildSourceCacheKey(tenantId, sourceSlug), buildSlugTenantKey(sourceSlug));
   });
 
   afterAll(async () => {
-    // Clean up only this test's cache key
-    await redis.del(`${CACHE_PREFIX}${sourceSlug}`);
+    // Clean up only this test's cache keys
+    await redis.del(buildSourceCacheKey(tenantId, sourceSlug), buildSlugTenantKey(sourceSlug));
     // Clean up DB
     await db.sql`DELETE FROM events WHERE tenant_id = ${tenantId}`;
     await db.sql`DELETE FROM destinations WHERE tenant_id = ${tenantId}`;
@@ -86,7 +89,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
 
   it("should populate cache on first webhook (cache miss)", async () => {
     // Verify cache is empty
-    const cacheBefore = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const cacheBefore = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheBefore).toBeNull();
 
     // Send webhook
@@ -103,8 +106,8 @@ describe("Source config cache integration (ingestion + source update)", () => {
 
     expect(response.statusCode).toBe(200);
 
-    // Verify cache is now populated
-    const cacheAfter = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    // Verify cache is now populated under tenant-scoped key
+    const cacheAfter = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheAfter).not.toBeNull();
 
     const cached = JSON.parse(cacheAfter!);
@@ -128,12 +131,11 @@ describe("Source config cache integration (ingestion + source update)", () => {
     expect(r1.statusCode).toBe(200);
 
     // Verify cache is populated
-    const cacheKey = `${CACHE_PREFIX}${sourceSlug}`;
+    const cacheKey = buildSourceCacheKey(tenantId, sourceSlug);
     const cached = await redis.get(cacheKey);
     expect(cached).not.toBeNull();
 
-    // Second webhook — should use cache (no way to directly assert no-DB-query,
-    // but we can verify the cache key still exists and the request succeeds)
+    // Second webhook — should use cache
     const { payload: p2, signature: s2 } = makeSignedPayload({ event: "cache.hit.test2" });
     const r2 = await app.inject({
       method: "POST",
@@ -166,7 +168,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
     expect(webhookResponse.statusCode).toBe(200);
 
     // Verify cache is populated
-    const cacheBefore = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const cacheBefore = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheBefore).not.toBeNull();
 
     // Update source via PUT /api/sources/:id
@@ -182,7 +184,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
     expect(updateResponse.statusCode).toBe(200);
 
     // Verify cache is invalidated
-    const cacheAfter = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const cacheAfter = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheAfter).toBeNull();
   });
 
@@ -211,7 +213,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
     });
 
     // Verify cache is empty
-    const cacheEmpty = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const cacheEmpty = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheEmpty).toBeNull();
 
     // Send another webhook — should re-populate
@@ -228,7 +230,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
     expect(response.statusCode).toBe(200);
 
     // Verify cache is re-populated
-    const cacheRepopulated = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const cacheRepopulated = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(cacheRepopulated).not.toBeNull();
   });
 
@@ -248,7 +250,7 @@ describe("Source config cache integration (ingestion + source update)", () => {
     });
 
     // Verify cache populated
-    const before = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const before = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(before).not.toBeNull();
 
     // Update slug
@@ -264,11 +266,11 @@ describe("Source config cache integration (ingestion + source update)", () => {
     expect(updateResponse.statusCode).toBe(200);
 
     // Old slug cache should be invalidated
-    const oldSlugCache = await redis.get(`${CACHE_PREFIX}${sourceSlug}`);
+    const oldSlugCache = await redis.get(buildSourceCacheKey(tenantId, sourceSlug));
     expect(oldSlugCache).toBeNull();
 
     // New slug cache should also be empty (not pre-populated)
-    const newSlugCache = await redis.get(`${CACHE_PREFIX}${newSlug}`);
+    const newSlugCache = await redis.get(buildSourceCacheKey(tenantId, newSlug));
     expect(newSlugCache).toBeNull();
 
     // Restore original slug for other tests

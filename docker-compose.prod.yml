@@ -10,6 +10,20 @@ services:
     container_name: webhook-engine
     restart: unless-stopped
     env_file: .env
+    environment:
+      NODE_ENV: production
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
     depends_on:
       db:
         condition: service_healthy
@@ -25,6 +39,7 @@ services:
       - "traefik.enable=true"
       - "traefik.http.routers.webhook-engine.rule=Host(`webhooks.kingsleyonoh.com`)"
       - "traefik.http.routers.webhook-engine.entrypoints=websecure"
+      - "traefik.http.routers.webhook-engine.tls=true"
       - "traefik.http.routers.webhook-engine.tls.certresolver=letsencrypt"
       - "traefik.http.services.webhook-engine.loadbalancer.server.port=3000"
     networks:
@@ -39,6 +54,13 @@ services:
     environment:
       POSTGRES_DB: webhooks
       POSTGRES_USER: postgres
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
       interval: 10s
@@ -55,9 +77,21 @@ services:
     container_name: webhook-engine-redis
     restart: unless-stopped
     env_file: .env
-    command: ["sh", "-c", "redis-server --requirepass $${REDIS_PASSWORD} --maxmemory 256mb --maxmemory-policy noeviction"]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+          cpus: "0.5"
+    # Pass requirepass via stdin config so REDIS_PASSWORD never appears in /proc/<pid>/cmdline.
+    command:
+      - sh
+      - -c
+      - "printf 'requirepass %s\\nmaxmemory 256mb\\nmaxmemory-policy noeviction\\nappendonly yes\\nappendfsync everysec\\n' \"$$REDIS_PASSWORD\" | exec redis-server -"
     healthcheck:
-      test: ["CMD", "sh", "-c", "redis-cli -a $$REDIS_PASSWORD ping"]
+      # Use REDISCLI_AUTH env var instead of `-a` argv so the password is not exposed in process args.
+      test: ["CMD", "sh", "-c", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5

@@ -115,9 +115,6 @@ describe("POST /api/dead-letters/:deliveryId/retry (integration)", () => {
       RETURNING id
     `;
     tenantBDeliveryId = dlB[0]!.id as string;
-
-    // Clear BullMQ queue before tests
-    await testRedis.redis.flushdb();
   });
 
   afterAll(async () => {

@@ -17,7 +17,7 @@ export async function handleListSources(
 ): Promise<unknown> {
   const queryParse = paginationSchema.safeParse(request.query);
   if (!queryParse.success) {
-    const details = queryParse.error.errors.map((e) => e.message);
+    const details = queryParse.error.issues.map((e) => e.message);
     throw new ValidationError(
       "Invalid pagination parameters",
       details
