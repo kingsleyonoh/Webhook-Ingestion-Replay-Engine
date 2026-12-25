@@ -27,7 +27,7 @@ describe("Config loader", () => {
       expect(config.port).toBe(3000);
       expect(config.host).toBe("0.0.0.0");
       expect(config.logLevel).toBe("info");
-      expect(config.selfRegistrationEnabled).toBe(true);
+      expect(config.selfRegistrationEnabled).toBe(false);
     });
 
     it("should apply custom values when env vars are set", async () => {

@@ -29,10 +29,10 @@ const configSchema = z.object({
     .enum(["trace", "debug", "info", "warn", "error", "fatal"])
     .default("info"),
 
-  // Tenant management
+  // Tenant management (fail closed by default)
   SELF_REGISTRATION_ENABLED: z
     .string()
-    .default("true")
+    .default("false")
     .transform((val) => val === "true"),
 
   // Delivery
