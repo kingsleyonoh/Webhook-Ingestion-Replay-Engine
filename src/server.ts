@@ -106,6 +106,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   );
 
   const app = Fastify({
+    trustProxy: true,
     logger: {
       level: logLevel,
     },

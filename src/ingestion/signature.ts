@@ -74,6 +74,11 @@ export function verifySignature(params: VerifySignatureParams): boolean {
     return true;
   }
 
+  // Fail closed if verification is configured but header or secret is missing
+  if (!signatureHeader || !signingSecret) {
+    return false;
+  }
+
   // Timestamp tolerance check: reject stale signatures
   if (
     timestampMs !== undefined &&
