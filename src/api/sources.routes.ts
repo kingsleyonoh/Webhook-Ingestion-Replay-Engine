@@ -160,16 +160,11 @@ async function handleCreateSource(
     throw new DuplicateSourceError(slug);
   }
 
-  // Encrypt signing_secret before DB persistence
+  // Encrypt signing_secret before DB persistence (fail closed if key is missing/invalid)
   let encryptedSecret: string | null = null;
   if (signing_secret) {
-    try {
-      const encKey = getEncryptionKey();
-      encryptedSecret = encrypt(signing_secret, encKey);
-    } catch {
-      // If encryption key is not configured, store as-is (migration path)
-      encryptedSecret = signing_secret;
-    }
+    const encKey = getEncryptionKey();
+    encryptedSecret = encrypt(signing_secret, encKey);
   }
 
   try {
@@ -298,13 +293,9 @@ async function handleUpdateSource(
   if (updateData.signature_algo !== undefined)
     setClause.signatureAlgo = updateData.signature_algo;
   if (updateData.signing_secret !== undefined) {
-    // Encrypt signing_secret before DB persistence
-    try {
-      const encKey = getEncryptionKey();
-      setClause.signingSecret = encrypt(updateData.signing_secret, encKey);
-    } catch {
-      setClause.signingSecret = updateData.signing_secret;
-    }
+    // Encrypt signing_secret before DB persistence (fail closed if key is missing/invalid)
+    const encKey = getEncryptionKey();
+    setClause.signingSecret = encrypt(updateData.signing_secret, encKey);
   }
   if (updateData.enabled !== undefined)
     setClause.enabled = updateData.enabled;

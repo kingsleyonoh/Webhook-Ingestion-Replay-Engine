@@ -389,16 +389,32 @@ async function ingestionHandler(app: FastifyInstance): Promise<void> {
       request.body
     );
 
-    // Step 8: Enqueue delivery jobs for each selected active destination
-    if (deliveryDestinations.length > 0) {
-      const jobPromises = deliveryDestinations.map((dest) =>
-        deliverQueue.add("deliver", {
+    // Step 8: Enqueue delivery jobs for each selected active destination (single bulk RTT when >1)
+    if (deliveryDestinations.length === 1) {
+      await deliverQueue.add("deliver", {
+        eventId,
+        destinationId: deliveryDestinations[0]!.id,
+        tenantId: source.tenantId,
+      });
+
+      reqLogger.info(
+        {
           eventId,
-          destinationId: dest.id,
-          tenantId: source.tenantId,
-        })
+          destinationCount: 1,
+        },
+        "Delivery jobs enqueued"
       );
-      await Promise.all(jobPromises);
+    } else if (deliveryDestinations.length > 1) {
+      await deliverQueue.addBulk(
+        deliveryDestinations.map((dest) => ({
+          name: "deliver" as const,
+          data: {
+            eventId,
+            destinationId: dest.id,
+            tenantId: source.tenantId,
+          },
+        }))
+      );
 
       reqLogger.info(
         {

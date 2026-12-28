@@ -5,7 +5,7 @@
  */
 
 import { Worker } from "bullmq";
-import type { Job } from "bullmq";
+import type { Job, Queue } from "bullmq";
 import postgres from "postgres";
 
 import type { DeliverJobData } from "./queue.js";
@@ -18,6 +18,11 @@ interface WorkerConfig {
   databaseUrl: string;
   redisUrl: string;
   concurrency?: number;
+}
+
+export interface DeliveryJobDeps {
+  sql?: postgres.Sql;
+  queue?: Queue<DeliverJobData>;
 }
 
 function getMatchedDestinationIds(payload: unknown): Set<string> | null {
@@ -76,10 +81,18 @@ function stripInternalRoutingFields(payload: unknown): unknown {
 
 export async function processDeliveryJob(
   data: DeliverJobData,
-  config: WorkerConfig
+  config: WorkerConfig,
+  deps?: DeliveryJobDeps
 ): Promise<void> {
   const { eventId, destinationId, tenantId } = data;
-  const sql = postgres(config.databaseUrl, { max: 2 });
+  const ownsSql = !deps?.sql;
+  const sql =
+    deps?.sql ??
+    postgres(config.databaseUrl, {
+      max: 2,
+      idle_timeout: 20,
+      connect_timeout: 10,
+    });
 
   try {
     // Step 1: Load event + destination from DB
@@ -166,13 +179,19 @@ export async function processDeliveryJob(
         destination.backoff_base_ms,
         attemptNumber
       );
-      const queue = createDeliveryQueue(config.redisUrl);
-      await queue.add(
-        "deliver",
-        { eventId, destinationId, tenantId },
-        { delay: delayMs }
-      );
-      await queue.close();
+      const ownsQueue = !deps?.queue;
+      const queue = deps?.queue ?? createDeliveryQueue(config.redisUrl);
+      try {
+        await queue.add(
+          "deliver",
+          { eventId, destinationId, tenantId },
+          { delay: delayMs }
+        );
+      } finally {
+        if (ownsQueue) {
+          await queue.close();
+        }
+      }
     }
 
     // Step 7-8: After success, check if all destinations are done
@@ -186,25 +205,105 @@ export async function processDeliveryJob(
       );
     }
   } finally {
-    await sql.end();
+    if (ownsSql) {
+      await sql.end();
+    }
   }
 }
 
 /**
  * Create and return a BullMQ Worker that processes delivery jobs.
+ * Reuses a single shared Postgres pool and BullMQ retry Queue across all jobs
+ * instead of opening/closing connections on every webhook delivery.
  * Wire this into server startup for production use.
  */
 export function createDeliveryWorker(config: WorkerConfig): Worker<DeliverJobData> {
-  const worker = new Worker<DeliverJobData>(
-    "deliver",
-    async (job: Job<DeliverJobData>) => {
-      await processDeliveryJob(job.data, config);
-    },
-    {
-      connection: { url: config.redisUrl },
-      concurrency: config.concurrency ?? 10,
+  const concurrency = config.concurrency ?? 10;
+  let sharedSql: postgres.Sql | undefined;
+  let sharedQueue: Queue<DeliverJobData> | undefined;
+  let worker: Worker<DeliverJobData>;
+
+  try {
+    sharedSql = postgres(config.databaseUrl, {
+      max: Math.max(2, Math.min(concurrency, 10)),
+      idle_timeout: 20,
+      connect_timeout: 10,
+    });
+    sharedQueue = createDeliveryQueue(config.redisUrl);
+    sharedQueue.on("error", (err) => {
+      logger.error({ err }, "Shared delivery retry queue error");
+    });
+
+    const sql = sharedSql;
+    const queue = sharedQueue;
+
+    worker = new Worker<DeliverJobData>(
+      "deliver",
+      async (job: Job<DeliverJobData>) => {
+        await processDeliveryJob(job.data, config, {
+          sql,
+          queue,
+        });
+      },
+      {
+        connection: { url: config.redisUrl },
+        concurrency,
+      }
+    );
+  } catch (err) {
+    if (sharedQueue) {
+      void sharedQueue.close().catch((closeErr) => {
+        logger.error(
+          { err: closeErr },
+          "Failed to close shared delivery retry queue after init error"
+        );
+      });
     }
-  );
+    if (sharedSql) {
+      void sharedSql.end().catch((closeErr) => {
+        logger.error(
+          { err: closeErr },
+          "Failed to close shared delivery DB pool after init error"
+        );
+      });
+    }
+    throw err;
+  }
+
+  const sql = sharedSql;
+  const queue = sharedQueue;
+  let closeResourcesPromise: Promise<void> | null = null;
+  const closeSharedResources = (): Promise<void> => {
+    if (!closeResourcesPromise) {
+      closeResourcesPromise = Promise.allSettled([
+        queue.close(),
+        sql.end(),
+      ]).then((results) => {
+        for (const result of results) {
+          if (result.status === "rejected") {
+            logger.error(
+              { err: result.reason },
+              "Failed to close shared delivery worker resource"
+            );
+          }
+        }
+      });
+    }
+    return closeResourcesPromise;
+  };
+
+  worker.on("closed", () => {
+    void closeSharedResources();
+  });
+
+  const originalClose = worker.close.bind(worker);
+  worker.close = async (force?: boolean): Promise<void> => {
+    try {
+      await originalClose(force);
+    } finally {
+      await closeSharedResources();
+    }
+  };
 
   worker.on("failed", (job, error) => {
     logger.error(

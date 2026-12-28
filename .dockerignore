@@ -8,12 +8,25 @@ node_modules
 # Documentation & AI workflows (not needed in image)
 docs/
 .agent/
+.pi/
+.yolo/
 *.md
 LICENSE
 
-# Environment (injected at runtime)
+# Environment & secrets (injected at runtime)
 .env
 .env.*
+**/*.key
+**/*.pem
+**/*.cert
+**/*.p12
+**/*.pfx
+**/credentials.json
+
+# Docker
+docker-compose*.yml
+Dockerfile
+.dockerignore
 
 # IDE & OS
 .vscode
