@@ -99,7 +99,17 @@ export async function setCachedSource(
   const pipeline = redis.pipeline();
   pipeline.set(key, JSON.stringify(config), "EX", CACHE_TTL);
   pipeline.set(slugKey, tenantId, "EX", CACHE_TTL);
-  await pipeline.exec();
+  const results = await pipeline.exec();
+  if (results === null) {
+    throw new Error(
+      "Redis pipeline execution returned null while caching source config"
+    );
+  }
+  for (const [err] of results) {
+    if (err) {
+      throw err;
+    }
+  }
   cacheLogger.debug({ tenantId, slug }, "Source config cached");
 }
 

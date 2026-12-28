@@ -130,4 +130,40 @@ describe("Source config cache (unit)", () => {
   it("should export CACHE_PREFIX as source:config:", () => {
     expect(CACHE_PREFIX).toBe("source:config:");
   });
+
+  it("should throw when a pipelined SET command returns an error tuple", async () => {
+    const readonlyErr = new Error("READONLY");
+    const mockRedis = {
+      pipeline: () => {
+        const pipe = {
+          set: () => pipe,
+          exec: async () => [
+            [null, "OK"],
+            [readonlyErr, null],
+          ],
+        };
+        return pipe;
+      },
+    };
+
+    await expect(
+      setCachedSource(mockRedis as never, tenantA, sampleConfig.slug, sampleConfig)
+    ).rejects.toThrow("READONLY");
+  });
+
+  it("should throw when pipeline.exec() returns null", async () => {
+    const mockRedis = {
+      pipeline: () => {
+        const pipe = {
+          set: () => pipe,
+          exec: async () => null,
+        };
+        return pipe;
+      },
+    };
+
+    await expect(
+      setCachedSource(mockRedis as never, tenantA, sampleConfig.slug, sampleConfig)
+    ).rejects.toThrow(/pipeline execution returned null/i);
+  });
 });

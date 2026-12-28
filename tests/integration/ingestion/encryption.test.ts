@@ -201,6 +201,99 @@ describe("Signing secret encryption (integration)", () => {
     }
   });
 
+  it("should fail closed (no plaintext overwrite) on PUT /api/sources/:id when SIGNING_SECRET_KEY is unset", async () => {
+    const updateSlug = `api-encrypt-put-fail-${Date.now()}`;
+    const originalSecret = "whsec_original_secret";
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/sources",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+      },
+      payload: JSON.stringify({
+        name: `PUT Fail Closed Source ${Date.now()}`,
+        slug: updateSlug,
+        signature_header: "x-hub-signature-256",
+        signature_algo: "hmac-sha256",
+        signing_secret: originalSecret,
+      }),
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sourceId = JSON.parse(createRes.body).source.id as string;
+
+    const beforeRows = await db.sql`
+      SELECT signing_secret FROM sources WHERE id = ${sourceId} AND tenant_id = ${tenantId}
+    `;
+    const originalStoredSecret = beforeRows[0]!.signing_secret as string;
+    expect(originalStoredSecret).not.toBe(originalSecret);
+
+    const savedKey = process.env["SIGNING_SECRET_KEY"];
+    delete process.env["SIGNING_SECRET_KEY"];
+
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: `/api/sources/${sourceId}`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+        },
+        payload: JSON.stringify({
+          signing_secret: "whsec_must_never_overwrite_plaintext",
+        }),
+      });
+
+      expect(response.statusCode).toBeGreaterThanOrEqual(500);
+      const afterRows = await db.sql`
+        SELECT signing_secret FROM sources WHERE id = ${sourceId} AND tenant_id = ${tenantId}
+      `;
+      expect(afterRows).toHaveLength(1);
+      expect(afterRows[0]!.signing_secret).toBe(originalStoredSecret);
+    } finally {
+      if (savedKey !== undefined) {
+        process.env["SIGNING_SECRET_KEY"] = savedKey;
+      }
+      await db.sql`DELETE FROM sources WHERE id = ${sourceId} AND tenant_id = ${tenantId}`;
+    }
+  });
+
+  it("should fail closed (no plaintext write) when SIGNING_SECRET_KEY is malformed", async () => {
+    const failSlug = `api-encrypt-malformed-${Date.now()}`;
+    const savedKey = process.env["SIGNING_SECRET_KEY"];
+    process.env["SIGNING_SECRET_KEY"] = "not-a-valid-64-hex-key";
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/sources",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+        },
+        payload: JSON.stringify({
+          name: `Malformed Key Source ${Date.now()}`,
+          slug: failSlug,
+          signature_header: "x-hub-signature-256",
+          signature_algo: "hmac-sha256",
+          signing_secret: "whsec_must_never_be_plaintext",
+        }),
+      });
+
+      expect(response.statusCode).toBeGreaterThanOrEqual(500);
+      const dbResult = await db.sql`
+        SELECT signing_secret FROM sources WHERE slug = ${failSlug} AND tenant_id = ${tenantId}
+      `;
+      expect(dbResult).toHaveLength(0);
+    } finally {
+      if (savedKey !== undefined) {
+        process.env["SIGNING_SECRET_KEY"] = savedKey;
+      } else {
+        delete process.env["SIGNING_SECRET_KEY"];
+      }
+    }
+  });
+
   it("should cache encrypted secret in Redis, not plaintext", async () => {
     // Make a request that triggers cache population
     const payload = JSON.stringify({

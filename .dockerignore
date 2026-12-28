@@ -21,7 +21,7 @@ LICENSE
 **/*.cert
 **/*.p12
 **/*.pfx
-credentials.json
+**/credentials.json
 
 # Docker
 docker-compose*.yml

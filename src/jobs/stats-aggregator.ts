@@ -53,7 +53,17 @@ export async function runStatsAggregator(
         });
         sourcesUpdated++;
       }
-      await pipeline.exec();
+      const results = await pipeline.exec();
+      if (results === null) {
+        throw new Error(
+          "Redis pipeline execution returned null while updating source stats"
+        );
+      }
+      for (const [err] of results) {
+        if (err) {
+          throw err;
+        }
+      }
     }
 
     logger.info(

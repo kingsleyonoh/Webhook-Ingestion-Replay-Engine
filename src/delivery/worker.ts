@@ -219,33 +219,91 @@ export async function processDeliveryJob(
  */
 export function createDeliveryWorker(config: WorkerConfig): Worker<DeliverJobData> {
   const concurrency = config.concurrency ?? 10;
-  const sharedSql = postgres(config.databaseUrl, {
-    max: Math.max(2, Math.min(concurrency, 10)),
-    idle_timeout: 20,
-    connect_timeout: 10,
-  });
-  const sharedQueue = createDeliveryQueue(config.redisUrl);
+  let sharedSql: postgres.Sql | undefined;
+  let sharedQueue: Queue<DeliverJobData> | undefined;
+  let worker: Worker<DeliverJobData>;
 
-  const worker = new Worker<DeliverJobData>(
-    "deliver",
-    async (job: Job<DeliverJobData>) => {
-      await processDeliveryJob(job.data, config, {
-        sql: sharedSql,
-        queue: sharedQueue,
+  try {
+    sharedSql = postgres(config.databaseUrl, {
+      max: Math.max(2, Math.min(concurrency, 10)),
+      idle_timeout: 20,
+      connect_timeout: 10,
+    });
+    sharedQueue = createDeliveryQueue(config.redisUrl);
+    sharedQueue.on("error", (err) => {
+      logger.error({ err }, "Shared delivery retry queue error");
+    });
+
+    const sql = sharedSql;
+    const queue = sharedQueue;
+
+    worker = new Worker<DeliverJobData>(
+      "deliver",
+      async (job: Job<DeliverJobData>) => {
+        await processDeliveryJob(job.data, config, {
+          sql,
+          queue,
+        });
+      },
+      {
+        connection: { url: config.redisUrl },
+        concurrency,
+      }
+    );
+  } catch (err) {
+    if (sharedQueue) {
+      void sharedQueue.close().catch((closeErr) => {
+        logger.error(
+          { err: closeErr },
+          "Failed to close shared delivery retry queue after init error"
+        );
       });
-    },
-    {
-      connection: { url: config.redisUrl },
-      concurrency,
     }
-  );
+    if (sharedSql) {
+      void sharedSql.end().catch((closeErr) => {
+        logger.error(
+          { err: closeErr },
+          "Failed to close shared delivery DB pool after init error"
+        );
+      });
+    }
+    throw err;
+  }
 
-  let resourcesClosed = false;
+  const sql = sharedSql;
+  const queue = sharedQueue;
+  let closeResourcesPromise: Promise<void> | null = null;
+  const closeSharedResources = (): Promise<void> => {
+    if (!closeResourcesPromise) {
+      closeResourcesPromise = Promise.allSettled([
+        queue.close(),
+        sql.end(),
+      ]).then((results) => {
+        for (const result of results) {
+          if (result.status === "rejected") {
+            logger.error(
+              { err: result.reason },
+              "Failed to close shared delivery worker resource"
+            );
+          }
+        }
+      });
+    }
+    return closeResourcesPromise;
+  };
+
   worker.on("closed", () => {
-    if (resourcesClosed) return;
-    resourcesClosed = true;
-    void Promise.allSettled([sharedQueue.close(), sharedSql.end()]);
+    void closeSharedResources();
   });
+
+  const originalClose = worker.close.bind(worker);
+  worker.close = async (force?: boolean): Promise<void> => {
+    try {
+      await originalClose(force);
+    } finally {
+      await closeSharedResources();
+    }
+  };
 
   worker.on("failed", (job, error) => {
     logger.error(
