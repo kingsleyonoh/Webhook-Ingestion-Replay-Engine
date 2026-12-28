@@ -21,10 +21,12 @@ export type Database = PostgresJsDatabase<typeof schema>;
  */
 export function createSqlClient(
   connectionString: string,
-  options: { max?: number } = {}
+  options: { max?: number; idleTimeout?: number; connectTimeout?: number } = {}
 ): SqlClient {
   return postgres(connectionString, {
     max: options.max ?? 10,
+    idle_timeout: options.idleTimeout ?? 20,
+    connect_timeout: options.connectTimeout ?? 10,
   });
 }
 

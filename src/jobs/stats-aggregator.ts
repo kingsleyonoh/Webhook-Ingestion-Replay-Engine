@@ -40,16 +40,20 @@ export async function runStatsAggregator(
 
     let sourcesUpdated = 0;
 
-    for (const row of rows) {
-      const sourceId = row.source_id as string;
-      const success = Number(row.success_count ?? 0);
-      const failed = Number(row.failed_count ?? 0);
+    if (rows.length > 0) {
+      const pipeline = redis.pipeline();
+      for (const row of rows) {
+        const sourceId = row.source_id as string;
+        const success = Number(row.success_count ?? 0);
+        const failed = Number(row.failed_count ?? 0);
 
-      await redis.hset(`stats:source:${sourceId}`, {
-        success: success.toString(),
-        failed: failed.toString(),
-      });
-      sourcesUpdated++;
+        pipeline.hset(`stats:source:${sourceId}`, {
+          success: success.toString(),
+          failed: failed.toString(),
+        });
+        sourcesUpdated++;
+      }
+      await pipeline.exec();
     }
 
     logger.info(

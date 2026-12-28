@@ -167,6 +167,40 @@ describe("Signing secret encryption (integration)", () => {
     await db.sql`DELETE FROM sources WHERE slug = ${newSlug} AND tenant_id = ${tenantId}`;
   });
 
+  it("should fail closed (no plaintext write) when SIGNING_SECRET_KEY is unset", async () => {
+    const failSlug = `api-encrypt-fail-closed-${Date.now()}`;
+    const savedKey = process.env["SIGNING_SECRET_KEY"];
+    delete process.env["SIGNING_SECRET_KEY"];
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/sources",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+        },
+        payload: JSON.stringify({
+          name: `Fail Closed Source ${Date.now()}`,
+          slug: failSlug,
+          signature_header: "x-hub-signature-256",
+          signature_algo: "hmac-sha256",
+          signing_secret: "whsec_must_never_be_plaintext",
+        }),
+      });
+
+      expect(response.statusCode).toBeGreaterThanOrEqual(500);
+      const dbResult = await db.sql`
+        SELECT signing_secret FROM sources WHERE slug = ${failSlug} AND tenant_id = ${tenantId}
+      `;
+      expect(dbResult).toHaveLength(0);
+    } finally {
+      if (savedKey !== undefined) {
+        process.env["SIGNING_SECRET_KEY"] = savedKey;
+      }
+    }
+  });
+
   it("should cache encrypted secret in Redis, not plaintext", async () => {
     // Make a request that triggers cache population
     const payload = JSON.stringify({

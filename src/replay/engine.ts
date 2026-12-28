@@ -113,54 +113,126 @@ export async function executeReplay(params: {
     return { replayRequestId, totalEvents: 0, processed: 0, failed: 0 };
   }
 
-  // Step 4: Process in batches of batchSize
+  // Step 4: Process in batches of batchSize, prefetching active destinations per
+  // unique source_id and batching Redis addBulk + DB event status updates to avoid N+1.
+  const destCacheBySource = new Map<string, { id: string }[]>();
   let processed = 0;
   let failed = 0;
 
   for (let i = 0; i < matchingEvents.length; i += batchSize) {
     const batch = matchingEvents.slice(i, i + batchSize);
 
+    // Prefetch active destinations for any uncached sourceIds in this batch
+    const missingSourceIds = new Set<string>();
     for (const event of batch) {
+      if (event.sourceId && !destCacheBySource.has(event.sourceId)) {
+        missingSourceIds.add(event.sourceId);
+      }
+    }
+
+    if (missingSourceIds.size > 0) {
+      const sourceIdList = [...missingSourceIds];
+      const destRows = await db
+        .select({ id: destinations.id, sourceId: destinations.sourceId })
+        .from(destinations)
+        .where(
+          and(
+            eq(destinations.tenantId, tenantId),
+            inArray(destinations.sourceId, sourceIdList),
+            eq(destinations.enabled, true)
+          )
+        );
+
+      for (const sid of sourceIdList) {
+        destCacheBySource.set(sid, []);
+      }
+      for (const row of destRows) {
+        if (row.sourceId) {
+          destCacheBySource.get(row.sourceId)?.push({ id: row.id });
+        }
+      }
+    }
+
+    const batchJobs: { name: "deliver"; data: DeliverJobData }[] = [];
+    const batchEvents: typeof batch = [];
+    const batchEventIds: string[] = [];
+
+    for (const event of batch) {
+      if (!event.sourceId) {
+        replayLog.error(
+          { eventId: event.id, replayRequestId },
+          "Failed to replay event: missing sourceId"
+        );
+        failed++;
+        continue;
+      }
+
+      const activeDestinations = destCacheBySource.get(event.sourceId) ?? [];
+      for (const dest of activeDestinations) {
+        batchJobs.push({
+          name: "deliver",
+          data: {
+            eventId: event.id,
+            destinationId: dest.id,
+            tenantId,
+          },
+        });
+      }
+      batchEvents.push(event);
+      batchEventIds.push(event.id);
+    }
+
+    if (batchEventIds.length > 0) {
       try {
-        // Get active destinations for this event's source
-        const activeDestinations = await db
-          .select({ id: destinations.id })
-          .from(destinations)
-          .where(
-            and(
-              eq(destinations.tenantId, tenantId),
-              eq(destinations.sourceId, event.sourceId!),
-              eq(destinations.enabled, true)
-            )
-          );
-
-        if (activeDestinations.length > 0) {
-          // Enqueue deliver jobs for each active destination
-          const jobs = activeDestinations.map((dest) => ({
-            name: "deliver" as const,
-            data: {
-              eventId: event.id,
-              destinationId: dest.id,
-              tenantId,
-            },
-          }));
-
-          await queue.addBulk(jobs);
+        if (batchJobs.length > 0) {
+          await queue.addBulk(batchJobs);
         }
 
-        // Mark event status as 'replayed'
         await db
           .update(events)
           .set({ status: "replayed" })
-          .where(eq(events.id, event.id));
+          .where(
+            and(
+              eq(events.tenantId, tenantId),
+              inArray(events.id, batchEventIds)
+            )
+          );
 
-        processed++;
+        processed += batchEventIds.length;
       } catch (err) {
         replayLog.error(
-          { err, eventId: event.id, replayRequestId },
-          "Failed to replay event"
+          { err, replayRequestId, batchSize: batchEventIds.length },
+          "Batch replay failed — falling back to per-event replay"
         );
-        failed++;
+
+        for (const event of batchEvents) {
+          try {
+            const activeDestinations = destCacheBySource.get(event.sourceId!) ?? [];
+            if (activeDestinations.length > 0) {
+              await queue.addBulk(
+                activeDestinations.map((dest) => ({
+                  name: "deliver" as const,
+                  data: {
+                    eventId: event.id,
+                    destinationId: dest.id,
+                    tenantId,
+                  },
+                }))
+              );
+            }
+            await db
+              .update(events)
+              .set({ status: "replayed" })
+              .where(and(eq(events.tenantId, tenantId), eq(events.id, event.id)));
+            processed++;
+          } catch (itemErr) {
+            replayLog.error(
+              { err: itemErr, eventId: event.id, replayRequestId },
+              "Failed to replay event"
+            );
+            failed++;
+          }
+        }
       }
     }
 

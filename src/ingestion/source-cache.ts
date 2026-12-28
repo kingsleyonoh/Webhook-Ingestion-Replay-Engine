@@ -96,10 +96,10 @@ export async function setCachedSource(
 ): Promise<void> {
   const key = buildSourceCacheKey(tenantId, slug);
   const slugKey = buildSlugTenantKey(slug);
-  await Promise.all([
-    redis.set(key, JSON.stringify(config), "EX", CACHE_TTL),
-    redis.set(slugKey, tenantId, "EX", CACHE_TTL),
-  ]);
+  const pipeline = redis.pipeline();
+  pipeline.set(key, JSON.stringify(config), "EX", CACHE_TTL);
+  pipeline.set(slugKey, tenantId, "EX", CACHE_TTL);
+  await pipeline.exec();
   cacheLogger.debug({ tenantId, slug }, "Source config cached");
 }
 
