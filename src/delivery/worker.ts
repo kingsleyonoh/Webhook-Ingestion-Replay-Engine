@@ -4,6 +4,7 @@
  * retry with backoff or dead-letter → aggregate event status.
  */
 
+import { reconcileDeliveryStatus } from "./event-status.js";
 import { Worker } from "bullmq";
 import type { Job, Queue } from "bullmq";
 import postgres from "postgres";
@@ -25,33 +26,6 @@ export interface DeliveryJobDeps {
   queue?: Queue<DeliverJobData>;
 }
 
-function getMatchedDestinationIds(payload: unknown): Set<string> | null {
-  if (typeof payload === "string") {
-    try {
-      return getMatchedDestinationIds(JSON.parse(payload));
-    } catch {
-      return null;
-    }
-  }
-
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return null;
-  }
-
-  const matchedDestinationIds = (payload as Record<string, unknown>)[
-    "_matched_destination_ids"
-  ];
-
-  if (
-    !Array.isArray(matchedDestinationIds) ||
-    matchedDestinationIds.length === 0 ||
-    !matchedDestinationIds.every((id) => typeof id === "string")
-  ) {
-    return null;
-  }
-
-  return new Set(matchedDestinationIds);
-}
 
 /**
  * Process a single delivery job.
@@ -194,15 +168,8 @@ export async function processDeliveryJob(
       }
     }
 
-    // Step 7-8: After success, check if all destinations are done
-    if (isSuccess) {
-      await updateEventStatusIfAllDelivered(
-        sql,
-        eventId,
-        tenantId,
-        event.source_id,
-        event.payload
-      );
+    if (isSuccess || isDeadLetter) {
+      await reconcileDeliveryStatus(sql, eventId, tenantId);
     }
   } finally {
     if (ownsSql) {
@@ -373,53 +340,4 @@ async function getNextAttemptNumber(
   `;
   const maxAttempt = rows[0]?.max_attempt;
   return (maxAttempt ?? 0) + 1;
-}
-
-/**
- * Check if all enabled destinations for an event's source have successful
- * deliveries. If so, mark the event as 'delivered'.
- */
-async function updateEventStatusIfAllDelivered(
-  sql: postgres.Sql,
-  eventId: string,
-  tenantId: string,
-  sourceId: string,
-  payload: unknown
-): Promise<void> {
-  // Get all enabled destinations for this source
-  const enabledDests = await sql<{ id: string }[]>`
-    SELECT id FROM destinations
-    WHERE source_id = ${sourceId} AND tenant_id = ${tenantId} AND enabled = true
-  `;
-
-  if (enabledDests.length === 0) return;
-
-  const matchedDestinationIds = getMatchedDestinationIds(payload);
-  const requiredDests = matchedDestinationIds
-    ? enabledDests.filter((dest) => matchedDestinationIds.has(dest.id))
-    : enabledDests;
-
-  if (requiredDests.length === 0) return;
-
-  // For each destination, check if there's a 'success' delivery for this event
-  const successDests = await sql<{ destination_id: string }[]>`
-    SELECT DISTINCT destination_id
-    FROM deliveries
-    WHERE event_id = ${eventId}
-      AND tenant_id = ${tenantId}
-      AND status = 'success'
-  `;
-
-  const requiredIds = new Set(requiredDests.map((d) => d.id));
-  const successIds = new Set(successDests.map((d) => d.destination_id));
-
-  // Check if every required destination has a success delivery
-  const allDelivered = [...requiredIds].every((id) => successIds.has(id));
-
-  if (allDelivered) {
-    await sql`
-      UPDATE events SET status = 'delivered'
-      WHERE id = ${eventId} AND tenant_id = ${tenantId}
-    `;
-  }
 }

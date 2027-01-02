@@ -82,7 +82,7 @@ describe("Event persistence + idempotency (integration)", () => {
       WHERE id = ${body.eventId}
     `;
     expect(events).toHaveLength(1);
-    expect(events[0]!.status).toBe("pending");
+    expect(events[0]!.status).toBe("no_destinations");
   });
 
   it("should return 200 without re-processing on duplicate idempotency key", async () => {

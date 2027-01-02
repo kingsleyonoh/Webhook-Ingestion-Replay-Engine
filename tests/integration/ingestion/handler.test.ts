@@ -7,7 +7,7 @@
  * - unknown slug -> 404
  * - disabled source -> 404
  * - signature failure -> 401, event persisted with 'rejected' status
- * - valid signature -> 200, event persisted with 'pending' status
+ * - valid signature -> 200, event persisted without destinations
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
@@ -146,7 +146,7 @@ describe("POST /webhooks/:sourceSlug (integration)", () => {
     expect(events[0]!.status).toBe("rejected");
   });
 
-  it("should persist event with pending status on valid signature", async () => {
+  it("should persist event with no destinations on valid signature", async () => {
     const payload = JSON.stringify({ event: "persist.test", data: { id: 200 } });
     const rawBody = Buffer.from(payload);
     const signature = crypto
@@ -167,13 +167,13 @@ describe("POST /webhooks/:sourceSlug (integration)", () => {
     expect(response.statusCode).toBe(200);
     const body = JSON.parse(response.body);
 
-    // Verify event is persisted with pending status
+    // Verify event is persisted with no destinations
     const events = await db.sql`
       SELECT id, status, idempotency_key FROM events
       WHERE id = ${body.eventId}
     `;
     expect(events).toHaveLength(1);
-    expect(events[0]!.status).toBe("pending");
+    expect(events[0]!.status).toBe("no_destinations");
   });
 
   it("should not return 500 on duplicate rejected webhooks and must not poison valid idempotency key", async () => {

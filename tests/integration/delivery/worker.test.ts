@@ -385,6 +385,9 @@ describe("Delivery worker — processDeliveryJob (integration)", () => {
         backoffBaseMs: 100,
       });
 
+      // Other fixtures share this source but were never targets for this event.
+      await db.sql`UPDATE events SET metadata = jsonb_build_object(
+        'delivery_destinations', jsonb_build_array(${did}::text)) WHERE id = ${eid}`;
       // Single attempt = max_retries → dead_letter immediately
       nock(destUrl).post(urlPath).reply(500, "fail");
       await processDeliveryJob(
@@ -399,6 +402,8 @@ describe("Delivery worker — processDeliveryJob (integration)", () => {
 
       expect(deliveries).toHaveLength(1);
       expect(deliveries[0]!.status).toBe("dead_letter");
+      const [parent] = await db.sql`SELECT status FROM events WHERE id = ${eid}`;
+      expect(parent!.status).toBe("failed");
       expect(deliveries[0]!.next_retry_at).toBeNull();
     });
   });
@@ -580,6 +585,17 @@ describe("Delivery worker — processDeliveryJob (integration)", () => {
         SELECT status FROM events WHERE id = ${eid}
       `;
       expect(finalEvent[0]!.status).toBe("pending");
+      await db.sql`UPDATE destinations SET max_retries = 2 WHERE id = ${did2}`;
+      nock(destUrl).post(path2).reply(500, "terminal");
+      await processDeliveryJob({ eventId: eid, destinationId: did2, tenantId },
+        { databaseUrl: DATABASE_URL, redisUrl: REDIS_URL });
+      const [partial] = await db.sql`SELECT status FROM events WHERE id = ${eid}`;
+      expect(partial!.status).toBe("partial_failure");
+      nock(destUrl).post(path2).reply(200, "recovered");
+      await processDeliveryJob({ eventId: eid, destinationId: did2, tenantId },
+        { databaseUrl: DATABASE_URL, redisUrl: REDIS_URL });
+      const [recovered] = await db.sql`SELECT status FROM events WHERE id = ${eid}`;
+      expect(recovered!.status).toBe("delivered");
     });
   });
 });

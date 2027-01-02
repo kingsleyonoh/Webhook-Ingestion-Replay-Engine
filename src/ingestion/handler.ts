@@ -344,6 +344,23 @@ async function ingestionHandler(app: FastifyInstance): Promise<void> {
       ? { raw_base64: request.body.toString("base64") }
       : ((request.body as Record<string, unknown>) ?? {});
 
+    // Freeze the intended destinations with the event before any worker runs.
+    const activeDestinations = await db
+      .select({ id: destinations.id })
+      .from(destinations)
+      .where(
+        and(
+          eq(destinations.sourceId, source.id),
+          eq(destinations.tenantId, source.tenantId),
+          eq(destinations.enabled, true)
+        )
+      );
+
+    const deliveryDestinations = filterMatchedDestinations(
+      activeDestinations,
+      request.body
+    );
+
     // Step 6: Persist event with idempotency check
     const insertResult = await db
       .insert(events)
@@ -353,7 +370,8 @@ async function ingestionHandler(app: FastifyInstance): Promise<void> {
         idempotencyKey,
         headers: sanitizedHeaders,
         payload: safePayload,
-        status: "pending",
+        status: deliveryDestinations.length ? "pending" : "no_destinations",
+        metadata: { delivery_destinations: deliveryDestinations.map((d) => d.id) },
       })
       .onConflictDoNothing({
         target: [events.tenantId, events.sourceId, events.idempotencyKey],
@@ -371,23 +389,6 @@ async function ingestionHandler(app: FastifyInstance): Promise<void> {
     }
 
     const eventId = insertResult[0]!.id;
-
-    // Step 7: Look up active destinations for this source
-    const activeDestinations = await db
-      .select({ id: destinations.id })
-      .from(destinations)
-      .where(
-        and(
-          eq(destinations.sourceId, source.id),
-          eq(destinations.tenantId, source.tenantId),
-          eq(destinations.enabled, true)
-        )
-      );
-
-    const deliveryDestinations = filterMatchedDestinations(
-      activeDestinations,
-      request.body
-    );
 
     // Step 8: Enqueue delivery jobs for each selected active destination (single bulk RTT when >1)
     if (deliveryDestinations.length === 1) {

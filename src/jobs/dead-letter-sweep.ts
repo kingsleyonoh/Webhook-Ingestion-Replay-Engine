@@ -6,6 +6,7 @@
  * Updates status to 'dead_letter'. Skips already dead-lettered deliveries.
  */
 
+import { reconcileDeliveryStatus } from "../delivery/event-status.js";
 import { createSqlClient } from "../db/client.js";
 import { logger } from "../lib/logger.js";
 
@@ -32,7 +33,12 @@ export async function runDeadLetterSweep(
           SELECT max_retries FROM destinations
           WHERE destinations.id = deliveries.destination_id
         )
+      RETURNING event_id, tenant_id
     `;
+    const parents = new Map(result.map(row => [row.event_id, row.tenant_id]));
+    for (const [eventId, tenantId] of parents) {
+      await reconcileDeliveryStatus(sqlClient, eventId, tenantId);
+    }
 
     const promoted = result.count;
 

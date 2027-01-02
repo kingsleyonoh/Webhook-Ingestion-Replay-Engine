@@ -80,7 +80,7 @@ describe("No-destinations edge case (integration)", () => {
       SELECT id, status FROM events WHERE id = ${body.eventId}
     `;
     expect(events).toHaveLength(1);
-    expect(events[0]!.status).toBe("pending");
+    expect(events[0]!.status).toBe("no_destinations");
 
     // Verify no jobs were enqueued for THIS event
     const jobs = await deliverQueue.getWaiting();
